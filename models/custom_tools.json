@@ -1,14 +1,8 @@
 {
   "mcpServers": {
-    "open-terminal:8000": {
+    "custom-tools": {
       "command": "python3",
-      "args": [
-        "-u",
-        "/workspace/tools/execute_command.py"
-      ],
-      "env": {
-        "WORKSPACE_DIR": "/workspace"
-      }
+      "args": ["/ai-platform/tools/skill_tools.py"]
     }
   }
 }
