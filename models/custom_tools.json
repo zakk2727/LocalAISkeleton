@@ -2,7 +2,7 @@
   "mcpServers": {
     "custom-tools": {
       "command": "python3",
-      "args": ["/ai-platform/tools/skill_tools.py"]
+      "args": ["./tools/skill_tools.py"]
     }
   }
 }
