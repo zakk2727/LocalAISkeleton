@@ -171,7 +171,7 @@ services:
     container_name: redis-cache
     expose:
       - "6379"
-    command: redis-server --requirepass ${REDIS_PASSWORD:-secure_redis_password} --appendonly yes --maxmemory 768mb --maxmemory-policy allkeys-lru
+    command: redis-server --requirepass ${REDIS_PASSWORD:} --appendonly yes --maxmemory 768mb --maxmemory-policy allkeys-lru
     volumes:
       - redis_data_persistent:/data
     deploy:
