@@ -1,0 +1,38 @@
+# Secrets & Environment
+.env
+*.pem
+*.key
+
+# Model Weights (Keep presets.ini & custom_tools.json)
+models/*
+!models/presets.ini
+!models/custom_tools.json
+
+# Runtime Data, Media & Archives
+data/archive/*
+data/conversation_attachments/*
+data/knowledge_base/*
+!data/**/.gitkeep
+
+# Logs & Scratchpad
+logs/*.log
+workspace/tmp/*
+workspace/_checkpoint.json
+workspace/notes/*
+
+# Python & Node Artifacts
+__pycache__/
+*.py[cod]
+*.whl
+.venv/
+venv/
+node_modules/
+dist/
+build/
+
+# Docker Volumes & OS Files
+postgres_data_persistent/
+qdrant_data_persistent/
+redis_data_persistent/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,88 @@
+import json
+from contextlib import AsyncExitStack
+from pathlib import Path
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+CUSTOM_TOOLS_PATH = Path("/ai-platform/models/custom_tools.json")
+
+class MCPToolManager:
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self):
+        if self._initialized:
+            return
+        self._initialized = True
+        self.exit_stack = AsyncExitStack()
+        self.sessions: dict[str, ClientSession] = {}
+        self.tool_to_server: dict[str, str] = {}
+        self.openai_tools: list[dict] = []
+
+    async def startup(self):
+        """Read custom_tools.json, connect to each MCP server, and cache tool schemas."""
+        if not CUSTOM_TOOLS_PATH.exists():
+            print(f"Warning: {CUSTOM_TOOLS_PATH} not found.")
+            return
+
+        config = json.loads(CUSTOM_TOOLS_PATH.read_text(encoding="utf-8"))
+        servers = config.get("mcpServers", {})
+
+        for server_name, cfg in servers.items():
+            params = StdioServerParameters(
+                command=cfg["command"],
+                args=cfg.get("args", []),
+                env=cfg.get("env"),
+            )
+            read_stream, write_stream = await self.exit_stack.enter_async_context(
+                stdio_client(params)
+            )
+            session = await self.exit_stack.enter_async_context(
+                ClientSession(read_stream, write_stream)
+            )
+            await session.initialize()
+            self.sessions[server_name] = session
+
+            # Discover tools from the MCP server and format for llama.cpp
+            tools_response = await session.list_tools()
+            for tool in tools_response.tools:
+                self.tool_to_server[tool.name] = server_name
+                self.openai_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description or "",
+                        "parameters": tool.input_schema or {"type": "object", "properties": {}},
+                    },
+                })
+        print(f"Loaded {len(self.openai_tools)} MCP tools: {list(self.tool_to_server.keys())}")
+
+    async def shutdown(self):
+        await self.exit_stack.aclose()
+
+    async def execute_tool(self, name: str, raw_arguments: str) -> str:
+        """Execute a tool call on the owning MCP server."""
+        server_name = self.tool_to_server.get(name)
+        if not server_name:
+            return json.dumps({"error": f"Unknown MCP tool '{name}'"})
+
+        try:
+            args = json.loads(raw_arguments) if raw_arguments else {}
+        except json.JSONDecodeError as e:
+            return json.dumps({"error": f"Invalid JSON arguments: {e}"})
+
+        session = self.sessions[server_name]
+        result = await session.call_tool(name, arguments=args)
+
+        # Extract text blocks from MCP CallToolResult
+        outputs = [
+            block.text for block in result.content if getattr(block, "type", None) == "text"
+        ]
+        return "\n".join(outputs) if outputs else json.dumps({"status": "ok"})
+
+

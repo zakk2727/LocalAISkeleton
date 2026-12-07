@@ -1,0 +1,302 @@
+import os
+import re
+import shlex
+from pathlib import Path
+import json
+from datetime import datetime
+from typing import Any, Dict
+import subprocess
+import psutil
+import docker
+
+from fastmcp import FastMCP
+
+mcp = FastMCP("ARIA-tools")
+
+MEMORY_STORE_CLI = "/ai-platform/tools/memory_store.py"
+PG_SCHEMA_CLI = "/ai-platform/tools/pg_schema.py"
+PG_QUERY_CLI = "/ai-platform/tools/pg_query.py"
+SKILLS_ROOT = Path("./skills").resolve()
+WORKSPACE_DIR = "/ai-platform/workspace/"
+CHECKPOINT_PATH = os.path.join(WORKSPACE_DIR, "_checkpoint.json")
+NOTES_DIR = os.path.join(WORKSPACE_DIR, "notes/")
+TMP_DIR = os.path.join(WORKSPACE_DIR, "tmp/")
+
+
+def _memory_run(*args: str) -> dict[str, Any]:
+    """Run the memory_store CLI and parse its JSON output."""
+    cmd = ["python3", MEMORY_STORE_CLI, *[str(a) for a in args]]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0:
+        raise RuntimeError(f"memory_store {args[0]} failed: {proc.stderr.strip()[:500]}")
+    return json.loads(proc.stdout)
+
+
+@mcp.tool()
+def memory_add(text: str, user: str = "zakk", source: str = "manual", no_refresh: bool = False) -> dict[str, Any]:
+    """Store a durable user preference/observation in the user-memory store.
+
+    Use for stable facts (preferences, stack, conventions). Auto-refreshes the
+    LLM digest when the pending-observation trigger is hit. Returns status JSON.
+    """
+    cmd = ["add", text]
+    if no_refresh:
+        cmd.append("--no-refresh")
+    cmd += ["--user", user, "--source", source]
+    return _memory_run(*cmd)
+
+
+@mcp.tool()
+def memory_recall(query: str, user: str = "zakk", top_k: int = 5) -> dict[str, Any]:
+    """Two-stage retrieval (bge-m3 recall + bge-reranker-large rerank) over stored user memory.
+
+    Returns reranked observations plus the current digest when fresh.
+    """
+    return _memory_run("recall", query, "--user", user, "--top-k", top_k)
+
+
+@mcp.tool()
+def memory_digest(user: str = "zakk", force: bool = False) -> dict[str, Any]:
+    """(Re)generate the LLM digest of stored user preferences. Skips unless forced or trigger hit."""
+    cmd = ["digest", "--user", user]
+    if force:
+        cmd.append("--force")
+    return _memory_run(*cmd)
+
+
+@mcp.tool()
+def memory_stats(user: str = "zakk") -> dict[str, Any]:
+    """Counts per kind, pending observations since last digest, and last digest timestamp."""
+    return _memory_run("stats", "--user", user)
+
+
+@mcp.tool()
+def memory_list(user: str = "zakk", kind: str = None, limit: int = 50) -> list[dict[str, Any]]:
+    """List stored memory items (optionally filtered by kind: observation|digest), newest first."""
+    cmd = ["list", "--user", user, "--limit", limit]
+    if kind:
+        cmd += ["--kind", kind]
+    return _memory_run(*cmd)
+
+
+@mcp.tool()
+def memory_promote(pg_id: int) -> dict[str, Any]:
+    """Promote a confirmed transient observation to stable (confidence 1.0).
+
+    Use when Zakk explicitly confirms a transient fact. Takes the PG id from
+    memory_list; updates the PG row and syncs the matching Qdrant point payload.
+    """
+    return _memory_run("promote", "--pg-id", pg_id)
+
+@mcp.tool()
+def list_existing_skills() -> list[dict[str, str]]:
+    """Lists all installed skills and their YAML descriptions to prevent duplicates."""
+    if not SKILLS_ROOT.exists():
+        return []
+
+    skills = []
+    for skill_dir in sorted(SKILLS_ROOT.iterdir()):
+        skill_file = skill_dir / "SKILL.md"
+        if skill_dir.is_dir() and skill_file.exists():
+            content = skill_file.read_text(encoding="utf-8")
+            desc_match = re.search(
+                r"description:\s*>?\s*(.+?)(?=\n[a-z_]+:|\n---)", content, re.DOTALL
+            )
+            description = (
+                " ".join(desc_match.group(1).split()) if desc_match else "No description"
+            )
+            skills.append({"name": skill_dir.name, "description": description})
+    return skills
+
+@mcp.tool()
+def write_skill_file(
+    skill_name: str, content: str, subpath: str = "SKILL.md"
+) -> str:
+    """
+    Safely writes a SKILL.md or supporting file inside the skills/<skill_name>/ directory.
+    """
+    if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", skill_name):
+        raise ValueError("skill_name must be lowercase kebab-case (e.g., 'data-cleaner').")
+
+    target_dir = (SKILLS_ROOT / skill_name).resolve()
+    target_file = (target_dir / subpath).resolve()
+
+    # Prevent directory traversal outside ./skills/
+    if not str(target_file).startswith(str(SKILLS_ROOT)):
+        raise PermissionError("Path traversal detected. Writes must stay inside ./skills/.")
+
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text(content.strip() + "\n", encoding="utf-8")
+    return f"Successfully wrote {target_file.relative_to(Path.cwd())}"
+
+@mcp.tool()
+def dump_to_tmp(name: str, content: str) -> str:
+    """
+    Write large blocks of data to the tmp directory to preserve context.
+    Returns the path of the file created.
+    """
+    # Sanitize name
+    clean_name = "".join([c for c in name if c.isalnum() or c in (' ', '.', '_')]).strip()
+    file_path = os.path.join(TMP_DIR, f"{clean_name}.md")
+    
+    with open(file_path, 'w') as f:
+        f.write(content)
+    
+    return file_path
+
+@mcp.tool()
+def update_checkpoint(key: str, value: Any) -> str:
+    """Update a specific key in the checkpoint and return the file path."""
+    if not os.path.exists(CHECKPOINT_PATH):
+        with open(CHECKPOINT_PATH, 'w') as f:
+            json.dump({"last_updated": str(datetime.now()), "active_project": "none"}, f)
+    
+    with open(CHECKPOINT_PATH, 'r') as f:
+        data = json.load(f)
+    
+    data[key] = value
+    data["last_updated"] = str(datetime.now())
+    
+    with open(CHECKPOINT_PATH, 'w') as f:
+        json.dump(data, f, indent=4)
+    
+    return CHECKPOINT_PATH
+
+@mcp.tool()
+def add_note(content: str) -> str:
+    """Append content to today's note file in the notes directory."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    file_path = os.path.join(NOTES_DIR, f"{today}.md")
+    
+    with open(file_path, 'a') as f:
+        f.write(f"### {datetime.now().strftime('%H:%M:%S')}\n")
+        f.write(content + "\n\n")
+    
+    return file_path
+    
+@mcp.tool()
+def pg_list_tables(schema: str = "public", pattern: str = None) -> Any:
+    """List real tables in the ai_platform Postgres DB (name, size, row estimate).
+
+    ALWAYS call this (or pg_describe_table) before writing SQL — never guess
+    table names. `pattern` is a glob filter (e.g. 'conv%').
+    """
+    cmd = ["list", "--schema", schema]
+    if pattern:
+        cmd += ["--pattern", pattern]
+    proc = subprocess.run(["python3", PG_SCHEMA_CLI, *cmd],
+                          capture_output=True, text=True, timeout=60)
+    return json.loads(proc.stdout) if proc.stdout.strip() else {
+        "error": proc.stderr.strip()[:500]}
+
+
+@mcp.tool()
+def pg_describe_table(table: str, schema: str = "public") -> Any:
+    """Full schema of one table: columns (name, type, not_null, default),
+    primary key, FKs, unique/check constraints, indexes, comments.
+
+    Run this before querying a table you haven't inspected this session —
+    the column list in the output is the ground truth for SQL.
+    """
+    proc = subprocess.run(["python3", PG_SCHEMA_CLI, "describe", table,
+                           "--schema", schema],
+                          capture_output=True, text=True, timeout=60)
+    return json.loads(proc.stdout) if proc.stdout.strip() else {
+        "error": proc.stderr.strip()[:500]}
+
+
+@mcp.tool()
+def pg_fk_map(table: str = None) -> Any:
+    """Foreign-key join map: for each table (or one table), which columns
+    reference which table.column. Use to build correct JOINs.
+    """
+    cmd = ["fks"]
+    if table:
+        cmd.append(table)
+    proc = subprocess.run(["python3", PG_SCHEMA_CLI, *cmd],
+                          capture_output=True, text=True, timeout=60)
+    return json.loads(proc.stdout) if proc.stdout.strip() else {
+        "error": proc.stderr.strip()[:500]}
+
+
+@mcp.tool()
+def pg_query(sql: str, limit: int = 1000, write: bool = False,
+             out_file: str = None) -> Any:
+    """Run SQL against the ai_platform Postgres DB (safe, gated runner).
+
+    Read mode (default): SELECT/WITH/VALUES only, read-only connection.
+    write=True: also allows INSERT/UPDATE/DELETE (no DDL ever).
+    Multi-statement batches allowed (separated by ';') — atomic.
+    SELECT results capped at `limit` rows (max 5000); DML capped at 1000
+    affected rows per statement (exceeding rolls back the batch).
+    If `out_file` is given, full JSON goes to that file and a summary returns.
+    On error the JSON includes a `hint` (e.g. which tool to re-inspect with).
+    """
+    cmd = ["run", sql, "--limit", str(max(1, min(int(limit), 5000)))]
+    if write:
+        cmd.append("--write")
+    if out_file:
+        cmd += ["--out", out_file]
+    proc = subprocess.run(["python3", PG_QUERY_CLI, *cmd],
+                          capture_output=True, text=True, timeout=300)
+    return json.loads(proc.stdout) if proc.stdout.strip() else {
+        "error": proc.stderr.strip()[:500]}
+
+
+@mcp.tool()
+def get_vram_usage() -> Dict[str, Any]:
+   
+    """Collects VRAM usage via nvidia-smi, system memory via psutil, and active containers via the Docker SDK."""
+    
+    stats = {
+        "gpu_info": {},
+        "system_info": {},
+        "docker_info": []
+    }
+
+    # 1. Fetch NVIDIA VRAM Info
+    try:
+        # Querying name, total memory, and used memory
+        cmd = "nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader,nounit"
+        output = subprocess.check_output(cmd.split()).decode('utf-8').strip()
+        lines = output.split('\n')
+        
+        for line in lines:
+            parts = line.split(',')
+            if len(parts) >= 3:
+                stats["gpu_info"].append({
+                    "name": parts[0].strip(),
+                    "total_mb": int(parts[1].strip()),
+                    "used_mb": int(parts[2].strip())
+                })
+    except Exception as e:
+        stats["gpu_error"] = f"nvidia-smi failed: {str(e)}"
+
+    # 2. Fetch System RAM Info
+    mem = psutil.virtual_memory()
+    stats["system_info"] = {
+        "total_mb": mem.total // (1024 * 1024),
+        "used_mb": mem.used // (1024 * 1024),
+        "percent": mem.percent
+    }
+
+    # 3. Fetch Docker Container Info
+    try:
+        # Attempting connection via the standard socket; 
+        # if remote/bridged, it can be passed via base_url
+        client = docker.DockerClient(from_env=True)
+        containers = client.containers.list()
+        for container in containers:
+            stats["docker_info"].append({
+                "name": container.name,
+                "status": container.status,
+                "image": container.image.tags[0] if container.image.tags else "unknown"
+            })
+    except Exception as e:
+        stats["docker_error"] = f"Docker SDK failed: {str(e)}"
+
+    return stats
+
+
+if __name__ == "__main__":
+    mcp.run()
