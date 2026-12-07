@@ -3,9 +3,9 @@
 Env config (same convention as memory_store.py / conversation_ingest.py):
     PG_HOST (default postgres-sql-db)
     PG_PORT (default 5432)
-    PG_DB   (default ai_platform)
-    PG_USER (default platform_dev)
-    PG_PASS (default secure_dev_password)
+    PG_DB   (default )
+    PG_USER (default )
+    PG_PASS (default )
     PG_CONNECT_TIMEOUT (seconds, default 5)
     PG_STATEMENT_TIMEOUT_MS (default 30000)
 
@@ -18,9 +18,9 @@ import psycopg2
 
 PG_HOST = os.environ.get("PG_HOST", "postgres-sql-db")
 PG_PORT = int(os.environ.get("PG_PORT", "5432"))
-PG_DB = os.environ.get("PG_DB", "ai_platform")
-PG_USER = os.environ.get("PG_USER", "platform_dev")
-PG_PASS = os.environ.get("PG_PASS", "secure_dev_password")
+PG_DB = os.environ.get("PG_DB", "")
+PG_USER = os.environ.get("PG_USER", "")
+PG_PASS = os.environ.get("PG_PASS", "")
 PG_CONNECT_TIMEOUT = int(os.environ.get("PG_CONNECT_TIMEOUT", "5"))
 PG_STATEMENT_TIMEOUT_MS = int(os.environ.get("PG_STATEMENT_TIMEOUT_MS", "30000"))
 
