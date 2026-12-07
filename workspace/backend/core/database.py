@@ -11,7 +11,7 @@ class Database:
         if cls.pool is None:
             dsn = os.getenv(
                 "DATABASE_URL",
-                "postgresql://platform_dev:secure_dev_password@postgres-sql-db:5432/ai_platform"
+                "postgresql://User:pass@postgres-sql-db:5432/database"
             )
             cls.pool = await asyncpg.create_pool(
                 dsn=dsn,
