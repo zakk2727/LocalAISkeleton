@@ -30,8 +30,8 @@ CFG = {
     "pg": dict(
         host=os.environ.get("PG_HOST", "postgres-sql-db"),
         port=int(os.environ.get("PG_PORT", "5432")),
-        dbname=os.environ.get("PG_DB", "ai_platform"),
-        user=os.environ.get("PG_USER", "platform_dev"),
+        dbname=os.environ.get("PG_DB", ""),
+        user=os.environ.get("PG_USER", ""),
         password=os.environ.get("PG_PASS", ""),
     )
 }
