@@ -34,9 +34,9 @@ CFG = {
     "pg": dict(
         host=os.environ.get("PG_HOST", "postgres-sql-db"),
         port=int(os.environ.get("PG_PORT", "5432")),
-        dbname=os.environ.get("PG_DB", "ai_platform"),
-        user=os.environ.get("PG_USER", "platform_dev"),
-        password=os.environ.get("PG_PASS", "secure_dev_password"),
+        dbname=os.environ.get("PG_DB", ""),
+        user=os.environ.get("PG_USER", ""),
+        password=os.environ.get("PG_PASS", ""),
     ),
     "collection": os.environ.get("MS_COLLECTION", "user_preferences"),
     "embed_model": "bge-m3",
