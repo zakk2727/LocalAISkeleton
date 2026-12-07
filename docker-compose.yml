@@ -115,8 +115,6 @@ services:
     network_mode: host 
     privileged: true
     volumes:
-      #- /:/host_wsl                # Access to WSL2 Linux root
-      #- /mnt/c:/host_windows       # Direct access to your actual Windows C:\ drive
       - .:/ai-platform
       - ./models:/models
       - /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
