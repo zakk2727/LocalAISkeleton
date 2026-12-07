@@ -32,11 +32,8 @@ CFG = {
         port=int(os.environ.get("PG_PORT", "5432")),
         dbname=os.environ.get("PG_DB", "ai_platform"),
         user=os.environ.get("PG_USER", "platform_dev"),
-        password=os.environ.get("PG_PASS", "secure_dev_password"),
-    ),
-    "attachment_root": os.environ.get(
-        "ATTACH_ROOT", "/ai-platform/data/conversation_attachments"),
-    "log_file": "/ai-platform/logs/conversation_insights.log",
+        password=os.environ.get("PG_PASS", ""),
+    )
 }
 
 # ---------- secret scrubber (import-time, text fields only) ----------
