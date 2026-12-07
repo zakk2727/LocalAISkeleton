@@ -4,5 +4,5 @@
 use_default_settings: true
 
 server:
-  secret_key: "yzHbkeMWsk6gXauGOpq78GJgL99Q00"
+  secret_key: ""
   image_proxy: true
