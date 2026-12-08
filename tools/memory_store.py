@@ -23,8 +23,13 @@ import uuid
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from dotenv import load_dotenv
 
 import psycopg2
+
+# Anchor to the canonical .env regardless of CWD (tools/ -> /ai-platform/).
+_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_ENV_PATH)
 
 CFG = {
     "embed_url": os.environ.get("EMB_URL", "http://llama-cpp-embedding:8082/v1/embeddings"),
@@ -32,11 +37,11 @@ CFG = {
     "llm_url": os.environ.get("LLM_URL", "http://llama-cpp-server:8080/v1/chat/completions"),
     "qdrant": os.environ.get("QDRANT_URL", "http://qdrant:6333"),
     "pg": dict(
-        host=os.environ.get("PG_HOST", "postgres-sql-db"),
+        host=os.getenv("PG_HOST"),
         port=int(os.environ.get("PG_PORT", "5432")),
-        dbname=os.environ.get("PG_DB", "ai_platform"),
-        user=os.environ.get("PG_USER", "platform_dev"),
-        password=os.environ.get("PG_PASS", "secure_dev_password"),
+        dbname=os.getenv("PG_DB"),
+        user=os.getenv("PG_USER"),
+        password=os.getenv("PG_PASS"),
     ),
     "collection": os.environ.get("MS_COLLECTION", "user_preferences"),
     "embed_model": "bge-m3",

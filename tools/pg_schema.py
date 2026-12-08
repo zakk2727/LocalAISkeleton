@@ -17,7 +17,7 @@ import json
 import sys
 
 sys.path.insert(0, "/ai-platform/utils")
-from pg_conn import connect  # noqa: E402
+from utils.pg_conn import connect  # noqa: E402
 
 
 def _fail(msg: str) -> None:

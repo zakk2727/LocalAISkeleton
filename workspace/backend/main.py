@@ -21,6 +21,57 @@ import base64
 import re
 import httpx
 
+from agent.orchestrator import SubAgentOrchestrator
+
+ORCHESTRATOR_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_subagent",
+            "description": "Spawn an asynchronous background sub-agent worker for research, coding, or log analysis.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_role": {"type": "string", "enum": ["researcher", "coder", "analyst"]},
+                    "objective": {"type": "string", "description": "Clear, self-contained task instructions."},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["agent_role", "objective"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_subagent_status",
+            "description": "Query live progress, status, and result summaries for sub-agents in this session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Optional task UUID. Omit to list all workers."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_subagent",
+            "description": "Immediately cancel a running or queued background sub-agent worker.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "UUID of the sub-agent task to cancel."}
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+]
+
+ORCHESTRATOR_TOOL_NAMES = {t["function"]["name"] for t in ORCHESTRATOR_TOOLS}
+
+
 TTS_BASE_URL = os.getenv("TTS_BASE_URL", "http://aria-tts-engine:8880")
 TTS_VOICE = os.getenv("TTS_VOICE", "af_heart")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -33,6 +84,7 @@ mcp_manager = MCPToolManager()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.connect()
+    await SubAgentOrchestrator.ensure_schema()
     await mcp_manager.startup()
     yield
     await mcp_manager.shutdown()
@@ -46,9 +98,9 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, 
 # Initialize the processor
 processor = ContextProcessor()
 
-SYSTEM_PROMPT = """You are a conversational partner living on the user's computer. 
-You do not wait to be spoken to; you can chime in naturally.
-If you receive a [SYSTEM_IMPULSE] trigger and have nothing interesting, relevant, or natural to say, output ONLY the exact token: <SILENCE>"""
+#SYSTEM_PROMPT = """You are a conversational partner living on the user's computer. 
+#You do not wait to be spoken to; you can chime in naturally.
+#If you receive a [SYSTEM_IMPULSE] trigger and have nothing interesting, relevant, or natural to say, output ONLY the exact token: <SILENCE>"""
 
 @app.get("/health")
 async def health_check():
@@ -66,6 +118,18 @@ async def list_conversations(user_id: str = "zakk", limit: int = 50):
 async def get_conversation(session_id: str):
     turns = await ConversationStore.get_session_turns(session_id)
     return {"session_id": session_id, "turns": turns}
+
+@app.get("/sessions/{session_id}/agents")
+async def list_session_agents(session_id: str):
+    default_model = settings.instances[0].name if settings.instances else "ARIA-27B-Multimodal"
+    workers = await SubAgentOrchestrator.get_session_workers(session_id)
+    return {"session_id": session_id, "root_node": {"id": "aria_core", "label": default_model, "status": "active"}, "workers": workers,}
+    
+@app.get("/tasks/{task_id}/events")
+async def get_subagent_events(task_id: str):
+    events = await SubAgentOrchestrator.get_task_events(task_id)
+    return {"task_id": task_id, "events": events}
+
 
 class SessionState(str, Enum):
     IDLE = "idle"
@@ -203,6 +267,10 @@ class AgentSession:
         self.send_lock = asyncio.Lock()
         
         self._meta_task: Optional[asyncio.Task] = None
+        
+        self.orchestrator = SubAgentOrchestrator(self, mcp_manager)
+        for t in ORCHESTRATOR_TOOLS:
+            LLAMA_SERVER_TOOL_NAMES.add(t["function"]["name"])
 
     def schedule_metadata_emit(self, include_active_draft: bool = True):
         """Runs context metric calculation off the event loop and emits 'metadata' asynchronously."""
@@ -698,7 +766,7 @@ class AgentSession:
                 async for event in Adapter.call_llm_events(
                     model_name,
                     snapshot_history,
-                    tools=mcp_manager.openai_tools,
+                    tools=mcp_manager.openai_tools + ORCHESTRATOR_TOOLS,
                 ):
                     self.touch_activity()
                     if event["type"] == "reasoning":
@@ -847,6 +915,32 @@ class AgentSession:
                                 content=result,
                                 tool_call_id=tc["id"],
                                 )
+                            
+                        elif tc["name"] in ORCHESTRATOR_TOOL_NAMES:
+                            args = json.loads(tc["arguments"] or "{}")
+                            if tc["name"] == "spawn_subagent":
+                                await self.emit("status_update", content=f"Spawning {args.get('agent_role', 'worker')} sub-agent...")
+                                task_id = await self.orchestrator.spawn(
+                                    agent_role=args.get("agent_role", "researcher"),
+                                    objective=args.get("objective", ""),
+                                    model_name=model_name,
+                                    allowed_tools=args.get("allowed_tools"),
+                                )
+                                result = json.dumps({"task_id": task_id, "status": "running"})
+                            elif tc["name"] == "check_subagent_status":
+                                workers = await SubAgentOrchestrator.get_session_workers(
+                                    self.session_id, task_id=args.get("task_id")
+                                )
+                                result = json.dumps({"workers": workers})
+                            elif tc["name"] == "cancel_subagent":
+                                ok = await self.orchestrator.cancel_worker(args.get("task_id", ""))
+                                result = json.dumps({"task_id": args.get("task_id"), "cancelled": ok})
+
+                            await self.emit("tool_result", tool_call_id=tc["id"], name=tc["name"], result=result)
+                            async with self.history_lock:
+                                self.history.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+                            self.schedule_metadata_emit(include_active_draft=False)
+                            await self.record_turn(role="tool", content=result, tool_call_id=tc["id"])
                         else:
                             error_msg = json.dumps({"error": f"Unknown tool '{tc['name']}'"})
                             async with self.history_lock:
@@ -934,6 +1028,7 @@ async def websocket_endpoint(
             # 1. Handle session switching cleanly (barge-in first if currently streaming)
             if msg.get("session_id") and msg["session_id"] != session.session_id:
                 await session.barge_in()
+                await session.orchestrator.cancel_all()
                 session.session_id = msg["session_id"]
                 session.history.clear()
                 session.last_msg_id = None
@@ -950,6 +1045,16 @@ async def websocket_endpoint(
                 if not session.tts_enabled and session.active_tts is not None:
                     await session.active_tts.cancel()
                     session.active_tts = None
+                continue
+            
+            if msg.get("type") == "cancel_subagent":
+                if msg.get("task_id"):
+                    await session.orchestrator.cancel_worker(msg["task_id"])
+                continue
+            
+            if msg.get("type") == "sync_subagents":
+                workers = await SubAgentOrchestrator.get_session_workers(session.session_id)
+                await session.emit("subagent_sync", session_id=session.session_id, workers=workers)
                 continue
 
             # 2. Explicit cancel button
@@ -1046,9 +1151,12 @@ async def websocket_endpoint(
     try:
         await asyncio.gather(recv_task, work_task, impulse_task)
     except WebSocketDisconnect:
+        pass
+    finally:
         recv_task.cancel()
         work_task.cancel()
         impulse_task.cancel()
         await session.barge_in()
+        await session.orchestrator.cancel_all()  
         for bg in list(session.bg_tasks):
             bg.cancel()

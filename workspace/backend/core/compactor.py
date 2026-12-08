@@ -188,9 +188,13 @@ class ContextCompactor:
         if not force and before_tokens < int(limit * self.trigger_ratio):
             return history, None
 
-        anchor = history[:2]
-        hot_window = history[-self.hot_window_size :]
-        middle = history[2 : -self.hot_window_size]
+        anchor = list(history[:2])
+        hot_window = list(history[-self.hot_window_size :])
+        middle = list(history[2 : -self.hot_window_size])
+
+        # Prevent slicing between an assistant tool_calls turn and its tool responses
+        while middle and hot_window and hot_window[0].get("role") == "tool":
+            hot_window.insert(0, middle.pop())
 
         if not middle:
             return history, None
@@ -202,15 +206,22 @@ class ContextCompactor:
 
         strategy = "tool_prune"
         final_history = candidate_history
+        summary_text: Optional[str] = None
 
         # Stage 2: Run LLM summarization if still above target ratio, or if manually forced without tool savings
         if after_prune_tokens > int(limit * self.target_ratio) or (force and pruned_count == 0):
             summary_text = await self._summarize_middle_history(pruned_middle, model_name)
-            checkpoint_msg = {
-                "role": "system",
-                "content": f"<COMPACTED_CONTEXT_CHECKPOINT>\n{summary_text}\n</COMPACTED_CONTEXT_CHECKPOINT>",
-            }
-            final_history = anchor + [checkpoint_msg] + hot_window
+            checkpoint_pair = [
+                {
+                    "role": "user",
+                    "content": f"<COMPACTED_CONTEXT_CHECKPOINT>\n{summary_text}\n</COMPACTED_CONTEXT_CHECKPOINT>",
+                },
+                {
+                    "role": "assistant",
+                    "content": "Context checkpoint loaded. Continuing from saved state.",
+                },
+            ]
+            final_history = anchor + checkpoint_pair + hot_window
             strategy = "tool_prune+llm_summary"
 
         after_tokens = self.estimate_tokens(final_history)
@@ -226,7 +237,7 @@ class ContextCompactor:
                 "before_tokens": before_tokens,
                 "after_tokens": after_tokens,
                 "pruned_tool_outputs": pruned_count,
-                "summary": final_history[2]["content"] if strategy == "tool_prune+llm_summary" else None,
+                "summary": summary_text,
             }),
             model=model_name,
             user_id=user_id,

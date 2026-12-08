@@ -1,6 +1,6 @@
 """pg_conn.py — shared Postgres connection helper for /ai-platform tools.
 
-Env config (same convention as memory_store.py / conversation_ingest.py):
+Env config (loaded from /ai-platform/.env; key names match the .env file):
     PG_HOST (default postgres-sql-db)
     PG_PORT (default 5432)
     PG_DB   (default ai_platform)
@@ -13,14 +13,18 @@ Read-only is enforced at the server level via default_transaction_read_only
 so that even a buggy caller cannot write through a "read" connection.
 """
 import os
-
+from dotenv import load_dotenv
 import psycopg2
 
-PG_HOST = os.environ.get("PG_HOST", "postgres-sql-db")
+# Anchor to the canonical .env regardless of CWD (utils/ -> /ai-platform/).
+_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_ENV_PATH)
+
+PG_HOST = os.getenv("PG_HOST")
 PG_PORT = int(os.environ.get("PG_PORT", "5432"))
-PG_DB = os.environ.get("PG_DB", "ai_platform")
-PG_USER = os.environ.get("PG_USER", "platform_dev")
-PG_PASS = os.environ.get("PG_PASS", "secure_dev_password")
+PG_DB = os.getenv("PG_DB")
+PG_USER = os.getenv("PG_USER")
+PG_PASS = os.getenv("PG_PASS")
 PG_CONNECT_TIMEOUT = int(os.environ.get("PG_CONNECT_TIMEOUT", "5"))
 PG_STATEMENT_TIMEOUT_MS = int(os.environ.get("PG_STATEMENT_TIMEOUT_MS", "30000"))
 

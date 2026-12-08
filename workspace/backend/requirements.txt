@@ -10,3 +10,5 @@ docker
 psycopg2-binary
 fastmcp
 asyncpg
+redis
+python-dotenv

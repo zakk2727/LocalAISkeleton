@@ -7,6 +7,7 @@
 models/*
 !models/presets.ini
 !models/custom_tools.json
+prompts/SYSTEM_PROMPT.md
 
 # Runtime Data, Media & Archives
 data/archive/*
@@ -36,3 +37,4 @@ qdrant_data_persistent/
 redis_data_persistent/
 .DS_Store
 Thumbs.db
+structure.txt

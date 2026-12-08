@@ -1,0 +1,537 @@
+import asyncio
+import json
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+
+import redis.asyncio as redis
+from adapters.adapter import Adapter
+from core.database import db
+from mcp_manager import MCPToolManager
+
+REDIS_URL = "redis://:secure_redis_password@redis-cache:6379/0"
+
+SUBAGENT_PROFILES = {
+    "researcher": (
+        "You are a focused Research Sub-Agent. Use SearXNG and Qdrant tools to gather verified facts. "
+        "Save raw findings to /ai-platform/workspace/tmp/ when appropriate and return a concise summary."
+    ),
+    "coder": (
+        "You are a Software Engineering Sub-Agent. Write clean, production-ready code inside /ai-platform. "
+        "Verify syntax and tests before reporting completion."
+    ),
+    "analyst": (
+        "You are a Log & Data Analyst Sub-Agent. Inspect bulky logs or datasets, identify root causes, "
+        "and return only actionable bullet points."
+    ),
+}
+
+
+class SubAgentOrchestrator:
+    def __init__(self, session, mcp_manager: MCPToolManager):
+        self.session = session
+        self.mcp = mcp_manager
+        self.redis = redis.from_url(REDIS_URL, decode_responses=True)
+        self.active_workers: Dict[str, asyncio.Task] = {}
+        self._worker_meta: Dict[str, Dict[str, Any]] = {}
+        
+    # In SubAgentOrchestrator (orchestrator.py)
+    @staticmethod
+    async def get_task_events(task_id: str) -> List[Dict[str, Any]]:
+        rows = await db.fetch(
+            """
+            SELECT id,
+                   task_id::text AS task_id,
+                   step_num,
+                   event_type,
+                   COALESCE(tool_name, '') AS tool_name,
+                   payload::text AS payload,
+                   tokens_delta,
+                   created_at::text AS created_at
+            FROM public.agent_task_events
+            WHERE task_id = $1
+            ORDER BY id ASC
+            """,
+            uuid.UUID(task_id),
+        )
+        return [dict(r) for r in rows]
+
+
+    @staticmethod
+    async def ensure_schema() -> None:
+        """Ensures the normalized agent_task_ledger table and indexes exist on startup."""
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS public.agent_task_ledger (
+                id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                task_id uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+                session_id text REFERENCES public.conversations(session_id) ON DELETE CASCADE,
+                spawn_turn_id int REFERENCES public.conversation_turns(id) ON DELETE SET NULL,
+                parent_task_id uuid REFERENCES public.agent_task_ledger(task_id) ON DELETE CASCADE,
+                agent_role text NOT NULL DEFAULT 'general',
+                model_name text NOT NULL DEFAULT 'ARIA-27B-Multimodal',
+                objective text NOT NULL,
+                status text NOT NULL DEFAULT 'queued',
+                progress_pct int4 NOT NULL DEFAULT 0 CHECK (progress_pct BETWEEN 0 AND 100),
+                current_step text DEFAULT '',
+                active_tool text DEFAULT '',
+                result_summary text DEFAULT '',
+                artifact_path text DEFAULT '',
+                tokens_used int NOT NULL DEFAULT 0,
+                created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now(),
+                completed_at timestamptz
+            );
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_task_ledger_session_status
+                ON public.agent_task_ledger(session_id, status);
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_task_ledger_parent_task
+                ON public.agent_task_ledger(parent_task_id)
+                WHERE parent_task_id IS NOT NULL;
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS public.agent_task_events (
+                id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                task_id uuid NOT NULL REFERENCES public.agent_task_ledger(task_id) ON DELETE CASCADE,
+                step_num int NOT NULL,
+                event_type text NOT NULL,       -- 'reasoning', 'tool_call', 'tool_result', 'error'
+                tool_name text,
+                payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+                tokens_delta int DEFAULT 0,
+                created_at timestamptz NOT NULL DEFAULT now());
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_task_events_task_step
+                ON public.agent_task_events(task_id, step_num);
+            """
+                )
+
+    async def _resolve_latest_spawn_turn_id(self) -> Optional[int]:
+        """Finds the most recent assistant turn ID in conversation_turns to link spawn_turn_id."""
+        row = await db.fetchrow(
+            """
+            SELECT id
+            FROM public.conversation_turns
+            WHERE session_id = $1 AND role = 'assistant'
+            ORDER BY seq DESC, id DESC
+            LIMIT 1
+            """,
+            self.session.session_id,
+        )
+        return int(row["id"]) if row else None
+
+    async def spawn(
+        self,
+        agent_role: str,
+        objective: str,
+        model_name: str = "ARIA-27B-Multimodal",
+        allowed_tools: Optional[List[str]] = None,
+        parent_task_id: Optional[str] = None,
+        spawn_turn_id: Optional[int] = None,
+    ) -> str:
+        task_id = str(uuid.uuid4())
+        started_at_monotonic = time.monotonic()
+
+        if spawn_turn_id is None:
+            spawn_turn_id = await self._resolve_latest_spawn_turn_id()
+
+        parent_uuid = uuid.UUID(parent_task_id) if parent_task_id else None
+
+        await db.execute(
+            """
+            INSERT INTO public.agent_task_ledger (
+                task_id, session_id, spawn_turn_id, parent_task_id,
+                agent_role, model_name, objective, status,
+                progress_pct, current_step, active_tool
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', 5, 'Initializing worker...', '')
+            """,
+            uuid.UUID(task_id),
+            self.session.session_id,
+            spawn_turn_id,
+            parent_uuid,
+            agent_role,
+            model_name,
+            objective,
+        )
+
+        self._worker_meta[task_id] = {
+            "agent_role": agent_role,
+            "model_name": model_name,
+            "parent_task_id": parent_task_id,
+            "objective": objective,
+            "started_monotonic": started_at_monotonic,
+            "tokens_used": 0,
+        }
+
+        await self._broadcast_state(
+            task_id=task_id,
+            status="running",
+            progress_pct=5,
+            current_step="Initializing worker...",
+        )
+
+        worker_task = asyncio.create_task(
+            self._run_worker(
+                task_id=task_id,
+                agent_role=agent_role,
+                objective=objective,
+                model_name=model_name,
+                allowed_tools=allowed_tools,
+            )
+        )
+        self.active_workers[task_id] = worker_task
+        self.session.spawn_background_task(worker_task, label=f"{agent_role}:{task_id[:8]}")
+        return task_id
+
+    async def cancel_worker(self, task_id: str) -> bool:
+        task = self.active_workers.pop(task_id, None)
+        if task and not task.done():
+            task.cancel()
+
+        await db.execute(
+            """
+            UPDATE public.agent_task_ledger
+            SET status = 'cancelled',
+                current_step = 'Cancelled by user/ARIA',
+                active_tool = '',
+                updated_at = NOW(),
+                completed_at = NOW()
+            WHERE task_id = $1 AND status IN ('queued', 'running')
+            """,
+            uuid.UUID(task_id),
+        )
+
+        await self._broadcast_state(
+            task_id=task_id,
+            status="cancelled",
+            progress_pct=0,
+            current_step="Cancelled by user/ARIA",
+        )
+        self._worker_meta.pop(task_id, None)
+        return True
+
+    async def cancel_all(self) -> None:
+        for tid in list(self.active_workers.keys()):
+            await self.cancel_worker(tid)
+
+    async def _record_step_event(
+        self, task_id: str, step_num: int, event_type: str, tool_name: str = "", payload: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Best-effort insert into agent_task_events if the optional 3NF audit table exists."""
+        try:
+            await db.execute(
+                """
+                INSERT INTO public.agent_task_events (task_id, step_num, event_type, tool_name, payload)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                uuid.UUID(task_id),
+                step_num,
+                event_type,
+                tool_name or None,
+                payload or {},
+            )
+        except Exception:
+            # Ignore if optional agent_task_events table has not been migrated
+            pass
+
+    async def _broadcast_state(
+        self,
+        task_id: str,
+        status: str,
+        progress_pct: int,
+        current_step: str,
+        active_tool: str = "",
+        result_summary: str = "",
+        artifact_path: str = "",
+    ) -> None:
+        meta = self._worker_meta.get(task_id, {})
+        started = meta.get("started_monotonic")
+        elapsed_ms = int((time.monotonic() - started) * 1000) if started else 0
+
+        payload = {
+            "timestamp_ms": int(time.time() * 1000),
+            "session_id": self.session.session_id,
+            "task_id": task_id,
+            "parent_task_id": meta.get("parent_task_id"),
+            "agent_role": meta.get("agent_role", "general"),
+            "model_name": meta.get("model_name", "ARIA-27B-Multimodal"),
+            "status": status,
+            "progress_pct": progress_pct,
+            "current_step": current_step,
+            "active_tool": active_tool,
+            "objective": meta.get("objective", ""),
+            "result_summary": result_summary,
+            "artifact_path": artifact_path,
+            "tokens_used": meta.get("tokens_used", 0),
+            "elapsed_ms": elapsed_ms,
+        }
+
+        await self.session.emit("subagent_update", **payload)
+        try:
+            await self.redis.publish(
+                f"aria:agent_events:{self.session.session_id}",
+                json.dumps({"type": "subagent_update", **payload}),
+            )
+        except Exception:
+            pass
+
+    async def _run_worker(
+        self,
+        task_id: str,
+        agent_role: str,
+        objective: str,
+        model_name: str,
+        allowed_tools: Optional[List[str]],
+    ) -> str:
+        task_uuid = uuid.UUID(task_id)
+        sys_prompt = SUBAGENT_PROFILES.get(agent_role, SUBAGENT_PROFILES["researcher"])
+        history: List[Dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": objective},
+        ]
+
+        blocked = {"spawn_subagent", "check_subagent_status", "cancel_subagent", "ask_clarification"}
+        tools = [
+            t
+            for t in self.mcp.openai_tools
+            if t["function"]["name"] not in blocked
+            and (not allowed_tools or t["function"]["name"] in allowed_tools)
+        ]
+
+        max_steps = 8
+        tokens_est = max(1, (len(sys_prompt) + len(objective)) // 4)
+
+        try:
+            for step_num in range(1, max_steps + 1):
+                progress = min(90, int((step_num / max_steps) * 85) + 10)
+                step_label = f"Reasoning pass {step_num}/{max_steps}"
+
+                await db.execute(
+                    """
+                    UPDATE public.agent_task_ledger
+                    SET progress_pct = $2,
+                        current_step = $3,
+                        active_tool = '',
+                        tokens_used = $4,
+                        updated_at = NOW()
+                    WHERE task_id = $1
+                    """,
+                    task_uuid,
+                    progress,
+                    step_label,
+                    tokens_est,
+                )
+                await self._broadcast_state(task_id, "running", progress, step_label)
+
+                assistant_chunks: List[str] = []
+                tool_calls: List[Dict[str, Any]] = []
+
+                async for event in Adapter.call_llm_events(model_name, history, tools=tools):
+                    if event["type"] == "content":
+                        assistant_chunks.append(event["chunk"])
+                    elif event["type"] == "tool_call":
+                        tool_calls.append(event["tool_call"])
+
+                reply = "".join(assistant_chunks).strip()
+                tokens_est += max(1, len(reply) // 4)
+                if task_id in self._worker_meta:
+                    self._worker_meta[task_id]["tokens_used"] = tokens_est
+
+                if not tool_calls:
+                    await db.execute(
+                        """
+                        UPDATE public.agent_task_ledger
+                        SET status = 'completed',
+                            progress_pct = 100,
+                            current_step = 'Completed',
+                            active_tool = '',
+                            result_summary = $2,
+                            tokens_used = $3,
+                            updated_at = NOW(),
+                            completed_at = NOW()
+                        WHERE task_id = $1
+                        """,
+                        task_uuid,
+                        reply,
+                        tokens_est,
+                    )
+                    await self._record_step_event(task_id, step_num, "completion", payload={"summary": reply[:1000]})
+                    await self._broadcast_state(
+                        task_id=task_id,
+                        status="completed",
+                        progress_pct=100,
+                        current_step="Completed",
+                        result_summary=reply,
+                    )
+                    return reply
+
+                formatted_tcs = [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    }
+                    for tc in tool_calls
+                ]
+                history.append({"role": "assistant", "content": reply or None, "tool_calls": formatted_tcs})
+
+                for tc in tool_calls:
+                    tool_name = tc["name"]
+                    tool_label = f"Executing {tool_name}"
+
+                    await db.execute(
+                        """
+                        UPDATE public.agent_task_ledger
+                        SET progress_pct = $2,
+                            current_step = $3,
+                            active_tool = $4,
+                            tokens_used = $5,
+                            updated_at = NOW()
+                        WHERE task_id = $1
+                        """,
+                        task_uuid,
+                        progress,
+                        tool_label,
+                        tool_name,
+                        tokens_est,
+                    )
+                    await self._broadcast_state(
+                        task_id=task_id,
+                        status="running",
+                        progress_pct=progress,
+                        current_step=tool_label,
+                        active_tool=tool_name,
+                    )
+                    await self._record_step_event(
+                        task_id, step_num, "tool_call", tool_name=tool_name, payload={"arguments": tc["arguments"]}
+                    )
+
+                    res = await self.mcp.execute_tool(tool_name, tc["arguments"])
+                    if len(res) > 12000:
+                        res = res[:12000] + "\n...[TRUNCATED]..."
+
+                    tokens_est += max(1, len(res) // 4)
+                    if task_id in self._worker_meta:
+                        self._worker_meta[task_id]["tokens_used"] = tokens_est
+
+                    await self._record_step_event(
+                        task_id, step_num, "tool_result", tool_name=tool_name, payload={"preview": res[:1000]}
+                    )
+                    history.append({"role": "tool", "tool_call_id": tc["id"], "content": res})
+
+            raise RuntimeError(f"Sub-agent exceeded maximum step budget ({max_steps}).")
+
+        except asyncio.CancelledError:
+            await db.execute(
+                """
+                UPDATE public.agent_task_ledger
+                SET status = 'cancelled',
+                    current_step = 'Cancelled',
+                    active_tool = '',
+                    updated_at = NOW(),
+                    completed_at = COALESCE(completed_at, NOW())
+                WHERE task_id = $1
+                """,
+                task_uuid,
+            )
+            raise
+        except Exception as exc:
+            err_msg = str(exc)[:500]
+            await db.execute(
+                """
+                UPDATE public.agent_task_ledger
+                SET status = 'failed',
+                    current_step = $2,
+                    active_tool = '',
+                    tokens_used = $3,
+                    updated_at = NOW(),
+                    completed_at = NOW()
+                WHERE task_id = $1
+                """,
+                task_uuid,
+                f"Error: {err_msg}",
+                tokens_est,
+            )
+            await self._record_step_event(task_id, max_steps, "error", payload={"error": err_msg})
+            await self._broadcast_state(
+                task_id=task_id,
+                status="failed",
+                progress_pct=0,
+                current_step=f"Error: {err_msg}",
+            )
+            raise
+        finally:
+            self.active_workers.pop(task_id, None)
+            self._worker_meta.pop(task_id, None)
+
+    @staticmethod
+    async def get_session_workers(session_id: str, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Fetches normalized worker rows formatted for GET /sessions/{session_id}/agents and check_subagent_status."""
+        if task_id:
+            rows = await db.fetch(
+                """
+                SELECT
+                    task_id::text AS task_id,
+                    parent_task_id::text AS parent_task_id,
+                    spawn_turn_id,
+                    agent_role,
+                    model_name,
+                    status,
+                    progress_pct,
+                    COALESCE(current_step, '') AS current_step,
+                    COALESCE(active_tool, '') AS active_tool,
+                    objective,
+                    COALESCE(result_summary, '') AS result_summary,
+                    COALESCE(artifact_path, '') AS artifact_path,
+                    tokens_used,
+                    EXTRACT(EPOCH FROM (COALESCE(completed_at, NOW()) - created_at)) * 1000 AS elapsed_ms
+                FROM public.agent_task_ledger
+                WHERE session_id = $1 AND task_id = $2
+                ORDER BY id ASC
+                """,
+                session_id,
+                uuid.UUID(task_id),
+            )
+        else:
+            rows = await db.fetch(
+                """
+                SELECT
+                    task_id::text AS task_id,
+                    parent_task_id::text AS parent_task_id,
+                    spawn_turn_id,
+                    agent_role,
+                    model_name,
+                    status,
+                    progress_pct,
+                    COALESCE(current_step, '') AS current_step,
+                    COALESCE(active_tool, '') AS active_tool,
+                    objective,
+                    COALESCE(result_summary, '') AS result_summary,
+                    COALESCE(artifact_path, '') AS artifact_path,
+                    tokens_used,
+                    EXTRACT(EPOCH FROM (COALESCE(completed_at, NOW()) - created_at)) * 1000 AS elapsed_ms
+                FROM public.agent_task_ledger
+                WHERE session_id = $1
+                ORDER BY id ASC
+                """,
+                session_id,
+            )
+
+        workers = []
+        for r in rows:
+            item = dict(r)
+            item["elapsed_ms"] = int(item["elapsed_ms"] or 0)
+            workers.append(item)
+        return workers

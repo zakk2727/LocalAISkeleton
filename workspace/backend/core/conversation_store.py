@@ -71,7 +71,7 @@ class ConversationStore:
                     now
                 )
                 return next_seq
-
+            
     @staticmethod
     async def get_session_turns(session_id: str) -> List[Dict[str, Any]]:
         query = """

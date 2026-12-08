@@ -34,5 +34,26 @@ class Database:
         if cls.pool:
             await cls.pool.close()
             cls.pool = None
+            
+    @classmethod
+    async def execute(cls, query: str, *args: Any) -> str:
+        if cls.pool is None:
+            await cls.connect()
+        async with cls.pool.acquire() as conn:
+            return await conn.execute(query, *args)
+
+    @classmethod
+    async def fetch(cls, query: str, *args: Any) -> List[asyncpg.Record]:
+        if cls.pool is None:
+            await cls.connect()
+        async with cls.pool.acquire() as conn:
+            return await conn.fetch(query, *args)
+
+    @classmethod
+    async def fetchrow(cls, query: str, *args: Any) -> Optional[asyncpg.Record]:
+        if cls.pool is None:
+            await cls.connect()
+        async with cls.pool.acquire() as conn:
+            return await conn.fetchrow(query, *args)
 
 db = Database()

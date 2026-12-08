@@ -179,7 +179,7 @@ def pg_list_tables(schema: str = "public", pattern: str = None) -> Any:
     """List real tables in the ai_platform Postgres DB (name, size, row estimate).
 
     ALWAYS call this (or pg_describe_table) before writing SQL — never guess
-    table names. `pattern` is a glob filter (e.g. 'conv%').
+    table names. `pattern` is a glob filter (e.g. 'conv*').
     """
     cmd = ["list", "--schema", schema]
     if pattern:

@@ -155,6 +155,11 @@ services:
     ports:
       - "5432:5432"
     environment:
+      # Map our uniform PG_* keys to the names the postgres image expects
+      # (only consumed on first init of an empty data volume).
+      POSTGRES_DB: ${PG_DB}
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASS}
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
       - postgres_data_persistent:/var/lib/postgresql/data

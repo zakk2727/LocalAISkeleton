@@ -23,16 +23,19 @@ import re
 import sys
 import zipfile
 from datetime import datetime, timezone
+from dotenv import load_dotenv
 
 import psycopg2
 
+load_dotenv()
+
 CFG = {
     "pg": dict(
-        host=os.environ.get("PG_HOST", "postgres-sql-db"),
+        host=os.getenv("PG_HOST"),
         port=int(os.environ.get("PG_PORT", "5432")),
-        dbname=os.environ.get("PG_DB", "ai_platform"),
-        user=os.environ.get("PG_USER", "platform_dev"),
-        password=os.environ.get("PG_PASS", "secure_dev_password"),
+        dbname=os.getenv("PG_DB"),
+        user=os.getenv("PG_USER"),
+        password=os.getenv("PG_PASS"),
     ),
     "attachment_root": os.environ.get(
         "ATTACH_ROOT", "/ai-platform/data/conversation_attachments"),
