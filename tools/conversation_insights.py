@@ -30,8 +30,6 @@ CFG = {
     "chunk_chars": 12000,
     "dedup_threshold": 0.92,
     "max_facts_per_session": 10,
-    "log_file": "/ai-platform/logs/conversation_insights.log",
-    "checkpoint": "/ai-platform/workspace/_checkpoint.json",
 }
 
 MS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_store.py")

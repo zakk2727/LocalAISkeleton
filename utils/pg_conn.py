@@ -3,9 +3,9 @@
 Env config (loaded from /ai-platform/.env; key names match the .env file):
     PG_HOST (default postgres-sql-db)
     PG_PORT (default 5432)
-    PG_DB   (default ai_platform)
-    PG_USER (default platform_dev)
-    PG_PASS (default secure_dev_password)
+    PG_DB   (default )
+    PG_USER (default )
+    PG_PASS (default )
     PG_CONNECT_TIMEOUT (seconds, default 5)
     PG_STATEMENT_TIMEOUT_MS (default 30000)
 
