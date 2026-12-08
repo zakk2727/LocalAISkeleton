@@ -16,6 +16,7 @@ mcp = FastMCP("ARIA-tools")
 MEMORY_STORE_CLI = "/ai-platform/tools/memory_store.py"
 PG_SCHEMA_CLI = "/ai-platform/tools/pg_schema.py"
 PG_QUERY_CLI = "/ai-platform/tools/pg_query.py"
+CRON_CLI = "/ai-platform/tools/cron_tool.py"
 SKILLS_ROOT = Path("./skills").resolve()
 WORKSPACE_DIR = "/ai-platform/workspace/"
 CHECKPOINT_PATH = os.path.join(WORKSPACE_DIR, "_checkpoint.json")
@@ -241,6 +242,80 @@ def pg_query(sql: str, limit: int = 1000, write: bool = False,
                           capture_output=True, text=True, timeout=300)
     return json.loads(proc.stdout) if proc.stdout.strip() else {
         "error": proc.stderr.strip()[:500]}
+
+
+@mcp.tool()
+def cron_create(name: str, schedule: str, command: str, env: list[str] = None,
+                dir: str = None, timeout: int = 300, notes: str = None) -> Dict[str, Any]:
+    """Create (or upsert) a cron job in the ai_platform database.
+
+    `schedule` is a 5-field cron expression 'MIN HOUR DOM MON DOW' authored in
+    America/Chicago (CST/CDT). `command` is a shell command line. `env` is a
+    list of 'K=V' strings. The job is written to cron_jobs and its next fire
+    time is computed and stored. Returns the action (created|updated) and job.
+    """
+    cmd = ["create", name, "--schedule", schedule, "--command", command]
+    for pair in (env or []):
+        cmd += ["--env", pair]
+    if dir:
+        cmd += ["--dir", dir]
+    cmd += ["--timeout", str(timeout)]
+    if notes:
+        cmd += ["--notes", notes]
+    return _cron_run(*cmd)
+
+
+@mcp.tool()
+def cron_list(include_disabled: bool = True) -> Dict[str, Any]:
+    """List cron jobs (disabled included by default). Returns jobs with CST
+    display times and run counters."""
+    cmd = ["list"]
+    if include_disabled:
+        cmd.append("--all")
+    return _cron_run(*cmd)
+
+
+@mcp.tool()
+def cron_enable(name: str) -> Dict[str, Any]:
+    """Enable a cron job so the daemon will fire it on schedule."""
+    return _cron_run("enable", name)
+
+
+@mcp.tool()
+def cron_disable(name: str) -> Dict[str, Any]:
+    """Disable a cron job (kept in the DB, not fired)."""
+    return _cron_run("disable", name)
+
+
+@mcp.tool()
+def cron_run(name: str) -> Dict[str, Any]:
+    """Trigger a cron job immediately (recorded in cron_job_runs)."""
+    return _cron_run("run", name)
+
+
+@mcp.tool()
+def cron_remove(name: str) -> Dict[str, Any]:
+    """Delete a cron job and its run history."""
+    return _cron_run("remove", name)
+
+
+@mcp.tool()
+def cron_status() -> Dict[str, Any]:
+    """Daemon liveness (pid/log) plus per-job summary and the scheduler
+    timezone (America/Chicago)."""
+    return _cron_run("status")
+
+
+def _cron_run(*args: str) -> Dict[str, Any]:
+    """Run the cron_tool CLI and parse its JSON output."""
+    proc = subprocess.run(["python3", CRON_CLI, *[str(a) for a in args]],
+                          capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        try:
+            return json.loads(proc.stdout)
+        except Exception:
+            raise RuntimeError(f"cron_tool failed: {proc.stderr.strip()[:500]}")
+    return json.loads(proc.stdout)
 
 
 @mcp.tool()

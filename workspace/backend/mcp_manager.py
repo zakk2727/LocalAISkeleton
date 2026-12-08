@@ -1,6 +1,7 @@
 import json
 from contextlib import AsyncExitStack
 from pathlib import Path
+from typing import Callable, Awaitable
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -22,6 +23,7 @@ class MCPToolManager:
         self.exit_stack = AsyncExitStack()
         self.sessions: dict[str, ClientSession] = {}
         self.tool_to_server: dict[str, str] = {}
+        self.local_handlers: dict[str, Callable[[str], Awaitable[str]]] = {}
         self.openai_tools: list[dict] = []
 
     async def startup(self):
@@ -64,9 +66,23 @@ class MCPToolManager:
 
     async def shutdown(self):
         await self.exit_stack.aclose()
+        
+    def register_virtual_tool(self, schema: dict, handler: Callable[[str], Awaitable[str]],) -> None:
+        """Register or update an in-process tool inside the unified MCP registry."""
+        name = schema["function"]["name"]
+        self.local_handlers[name] = handler
+        # Avoid duplicate schemas if re-registered across sessions
+        self.openai_tools = [t for t in self.openai_tools if t.get("function", {}).get("name") != name]
+        self.openai_tools.append(schema)
+
+    def is_known_tool(self, name: str) -> bool:
+        return name in self.local_handlers or name in self.tool_to_server
 
     async def execute_tool(self, name: str, raw_arguments: str) -> str:
-        """Execute a tool call on the owning MCP server."""
+        """Execute either an in-process virtual tool or an external MCP server tool."""
+        if name in self.local_handlers:
+            return await self.local_handlers[name](raw_arguments)
+
         server_name = self.tool_to_server.get(name)
         if not server_name:
             return json.dumps({"error": f"Unknown MCP tool '{name}'"})
@@ -78,11 +94,9 @@ class MCPToolManager:
 
         session = self.sessions[server_name]
         result = await session.call_tool(name, arguments=args)
-
-        # Extract text blocks from MCP CallToolResult
-        outputs = [
-            block.text for block in result.content if getattr(block, "type", None) == "text"
-        ]
+        
+        outputs = [block.text for block in result.content if getattr(block, "type", None) == "text"]
+        
         return "\n".join(outputs) if outputs else json.dumps({"status": "ok"})
 
 

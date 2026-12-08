@@ -5,7 +5,6 @@
 
 # Model Weights (Keep presets.ini & custom_tools.json)
 models/*
-!models/presets.ini
 !models/custom_tools.json
 prompts/SYSTEM_PROMPT.md
 
@@ -19,7 +18,10 @@ data/knowledge_base/*
 logs/*.log
 workspace/tmp/*
 workspace/_checkpoint.json
+workspace/cron_scheduler.pid
 workspace/notes/*
+utils/croniter/*
+utils/dateutil/*
 
 # Python & Node Artifacts
 __pycache__/

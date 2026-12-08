@@ -23,55 +23,6 @@ import httpx
 
 from agent.orchestrator import SubAgentOrchestrator
 
-ORCHESTRATOR_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "spawn_subagent",
-            "description": "Spawn an asynchronous background sub-agent worker for research, coding, or log analysis.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "agent_role": {"type": "string", "enum": ["researcher", "coder", "analyst"]},
-                    "objective": {"type": "string", "description": "Clear, self-contained task instructions."},
-                    "allowed_tools": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["agent_role", "objective"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "check_subagent_status",
-            "description": "Query live progress, status, and result summaries for sub-agents in this session.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string", "description": "Optional task UUID. Omit to list all workers."}
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "cancel_subagent",
-            "description": "Immediately cancel a running or queued background sub-agent worker.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string", "description": "UUID of the sub-agent task to cancel."}
-                },
-                "required": ["task_id"],
-            },
-        },
-    },
-]
-
-ORCHESTRATOR_TOOL_NAMES = {t["function"]["name"] for t in ORCHESTRATOR_TOOLS}
-
-
 TTS_BASE_URL = os.getenv("TTS_BASE_URL", "http://aria-tts-engine:8880")
 TTS_VOICE = os.getenv("TTS_VOICE", "af_heart")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -86,6 +37,7 @@ async def lifespan(app: FastAPI):
     await db.connect()
     await SubAgentOrchestrator.ensure_schema()
     await mcp_manager.startup()
+    SubAgentOrchestrator.register_with_mcp(mcp_manager)
     yield
     await mcp_manager.shutdown()
     await db.disconnect()
@@ -269,8 +221,6 @@ class AgentSession:
         self._meta_task: Optional[asyncio.Task] = None
         
         self.orchestrator = SubAgentOrchestrator(self, mcp_manager)
-        for t in ORCHESTRATOR_TOOLS:
-            LLAMA_SERVER_TOOL_NAMES.add(t["function"]["name"])
 
     def schedule_metadata_emit(self, include_active_draft: bool = True):
         """Runs context metric calculation off the event loop and emits 'metadata' asynchronously."""
@@ -631,6 +581,8 @@ class AgentSession:
         max_ctx: Optional[int] = None,
     ):
         active_max_ctx = self._resolve_max_ctx(model_name, max_ctx)
+        
+        token = self.orchestrator.bind_context()
 
         # 1. Seed system prompt on the first turn
         async with self.history_lock:
@@ -766,7 +718,7 @@ class AgentSession:
                 async for event in Adapter.call_llm_events(
                     model_name,
                     snapshot_history,
-                    tools=mcp_manager.openai_tools + ORCHESTRATOR_TOOLS,
+                    tools=mcp_manager.openai_tools,
                 ):
                     self.touch_activity()
                     if event["type"] == "reasoning":
@@ -915,32 +867,6 @@ class AgentSession:
                                 content=result,
                                 tool_call_id=tc["id"],
                                 )
-                            
-                        elif tc["name"] in ORCHESTRATOR_TOOL_NAMES:
-                            args = json.loads(tc["arguments"] or "{}")
-                            if tc["name"] == "spawn_subagent":
-                                await self.emit("status_update", content=f"Spawning {args.get('agent_role', 'worker')} sub-agent...")
-                                task_id = await self.orchestrator.spawn(
-                                    agent_role=args.get("agent_role", "researcher"),
-                                    objective=args.get("objective", ""),
-                                    model_name=model_name,
-                                    allowed_tools=args.get("allowed_tools"),
-                                )
-                                result = json.dumps({"task_id": task_id, "status": "running"})
-                            elif tc["name"] == "check_subagent_status":
-                                workers = await SubAgentOrchestrator.get_session_workers(
-                                    self.session_id, task_id=args.get("task_id")
-                                )
-                                result = json.dumps({"workers": workers})
-                            elif tc["name"] == "cancel_subagent":
-                                ok = await self.orchestrator.cancel_worker(args.get("task_id", ""))
-                                result = json.dumps({"task_id": args.get("task_id"), "cancelled": ok})
-
-                            await self.emit("tool_result", tool_call_id=tc["id"], name=tc["name"], result=result)
-                            async with self.history_lock:
-                                self.history.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
-                            self.schedule_metadata_emit(include_active_draft=False)
-                            await self.record_turn(role="tool", content=result, tool_call_id=tc["id"])
                         else:
                             error_msg = json.dumps({"error": f"Unknown tool '{tc['name']}'"})
                             async with self.history_lock:
@@ -976,6 +902,7 @@ class AgentSession:
             await self.emit("error", message=str(err))
         finally:
             heartbeat.cancel()
+            self.orchestrator.reset_context(token)
 
 @app.websocket("/ws")
 async def websocket_endpoint(

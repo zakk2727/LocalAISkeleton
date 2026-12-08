@@ -8,6 +8,9 @@ import redis.asyncio as redis
 from adapters.adapter import Adapter
 from core.database import db
 from mcp_manager import MCPToolManager
+from contextvars import ContextVar
+
+_active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar("_active_orchestrator", default=None)
 
 REDIS_URL = "redis://:secure_redis_password@redis-cache:6379/0"
 
@@ -26,6 +29,51 @@ SUBAGENT_PROFILES = {
     ),
 }
 
+ORCHESTRATOR_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_subagent",
+            "description": "Spawn an asynchronous background sub-agent worker for research, coding, or log analysis.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_role": {"type": "string", "enum": ["researcher", "coder", "analyst"]},
+                    "objective": {"type": "string", "description": "Clear, self-contained task instructions."},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["agent_role", "objective"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_subagent_status",
+            "description": "Query live progress, status, and result summaries for sub-agents in this session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Optional task UUID. Omit to list all workers."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_subagent",
+            "description": "Immediately cancel a running or queued background sub-agent worker.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "UUID of the sub-agent task to cancel."}
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+]
 
 class SubAgentOrchestrator:
     def __init__(self, session, mcp_manager: MCPToolManager):
@@ -35,7 +83,57 @@ class SubAgentOrchestrator:
         self.active_workers: Dict[str, asyncio.Task] = {}
         self._worker_meta: Dict[str, Dict[str, Any]] = {}
         
-    # In SubAgentOrchestrator (orchestrator.py)
+    def bind_context(self):
+        """Bind this session's orchestrator to the current async task context."""
+        return _active_orchestrator.set(self)
+    
+    @staticmethod
+    def reset_context(token) -> None:
+        """Restore the previous context state using the token from bind_context()."""
+        if token is not None:
+            _active_orchestrator.reset(token)
+    
+    @classmethod
+    def register_with_mcp(cls, mcp_manager: MCPToolManager) -> None:
+        """Register orchestrator tools once into the singleton MCPToolManager."""
+        async def _dispatch(tool_name: str, raw_args: str) -> str:
+            orch = _active_orchestrator.get()
+            if orch is None:
+                return json.dumps({"error": "No active SubAgentOrchestrator bound to this session."})
+
+            args = json.loads(raw_args or "{}")
+            if tool_name == "spawn_subagent":
+                await orch.session.emit(
+                    "status_update",
+                    content=f"Spawning {args.get('agent_role', 'worker')} sub-agent...",
+                )
+                task_id = await orch.spawn(
+                    agent_role=args.get("agent_role", "researcher"),
+                    objective=args.get("objective", ""),
+                    model_name=orch.session.active_draft.get("model") or "ARIA-27B-Multimodal",
+                    allowed_tools=args.get("allowed_tools"),
+                )
+                return json.dumps({"task_id": task_id, "status": "running"})
+
+            if tool_name == "check_subagent_status":
+                workers = await cls.get_session_workers(
+                    orch.session.session_id, task_id=args.get("task_id")
+                )
+                return json.dumps({"workers": workers})
+
+            if tool_name == "cancel_subagent":
+                ok = await orch.cancel_worker(args.get("task_id", ""))
+                return json.dumps({"task_id": args.get("task_id"), "cancelled": ok})
+
+            return json.dumps({"error": f"Unhandled orchestrator tool: {tool_name}"})
+
+        for schema in ORCHESTRATOR_TOOLS:
+            t_name = schema["function"]["name"]
+            mcp_manager.register_virtual_tool(
+                schema,
+                lambda raw_args, name=t_name: _dispatch(name, raw_args),
+            )
+        
     @staticmethod
     async def get_task_events(task_id: str) -> List[Dict[str, Any]]:
         rows = await db.fetch(
@@ -55,7 +153,6 @@ class SubAgentOrchestrator:
             uuid.UUID(task_id),
         )
         return [dict(r) for r in rows]
-
 
     @staticmethod
     async def ensure_schema() -> None:
