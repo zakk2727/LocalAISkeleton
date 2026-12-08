@@ -101,6 +101,7 @@ services:
 
   # 2. DEDICATED EXECUTION SANDBOX (Builds React/Node apps, runs Python scripts)
   open-terminal:
+    <<: *common-base
     build:
       context: .
       dockerfile: Dockerfile.sandbox
@@ -110,13 +111,9 @@ services:
     environment:
       - PORT=8000
       - HOST=0.0.0.0
-    restart: unless-stopped
     user: "${UID:-1000}:${GID:-1000}"
-    network_mode: host 
-    privileged: true
     volumes:
       - .:/ai-platform
-      - ./models:/models
       - /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
       - /var/run/docker.sock:/var/run/docker.sock
     deploy:
@@ -174,7 +171,7 @@ services:
     container_name: redis-cache
     expose:
       - "6379"
-    command: redis-server --requirepass ${REDIS_PASSWORD:} --appendonly yes --maxmemory 768mb --maxmemory-policy allkeys-lru
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes --maxmemory 768mb --maxmemory-policy allkeys-lru
     volumes:
       - redis_data_persistent:/data
     deploy:
@@ -200,29 +197,7 @@ services:
           cpus: '0.5'
           memory: 1G
 
-  # 7. MCP Inspector
-  mcp-inspector:
-    <<: *common-base
-    build:
-      context: .
-      dockerfile: Dockerfile.inspector
-    container_name: mcp-inspector
-    entrypoint: ["npx", "@modelcontextprotocol/inspector"]
-    command: ["--config", "/models/custom_tools.json"]
-    volumes:
-      - ./models:/models
-      - .:/ai-platform
-    ports:
-      - "8081:8081"
-      - "6274:6274"
-      - "6277:6277"
-    environment:
-      - PORT=8081
-      - HOST=0.0.0.0
-      - ALLOWED_ORIGINS=http://localhost:6274
-      - DANGEROUSLY_BIND_ALL_INTERFACES=true
-    restart: unless-stopped
-
+  # 7. Backend Harness
   backend:
     <<: *common-base
     build: 
@@ -243,6 +218,7 @@ services:
       - ai-platform-mesh
     restart: unless-stopped
 
+  # 8. React Frontend
   frontend:
     <<: *common-base
     build: 
@@ -263,7 +239,7 @@ services:
       - backend
     restart: unless-stopped
 
-  #10 Text-to-Speech Engine
+  # 9. Text-to-Speech Engine
   tts-engine:
     <<: *common-base
     image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
