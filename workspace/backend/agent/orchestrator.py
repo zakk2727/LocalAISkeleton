@@ -75,6 +75,10 @@ ORCHESTRATOR_TOOLS = [
     },
 ]
 
+ROLE_RESTRICTED_TOOLS = {
+    "search_wikipedia": {"researcher"},
+}
+
 class SubAgentOrchestrator:
     def __init__(self, session, mcp_manager: MCPToolManager):
         self.session = session
@@ -278,18 +282,18 @@ class SubAgentOrchestrator:
             progress_pct=5,
             current_step="Initializing worker...",
         )
-
-        worker_task = asyncio.create_task(
+        
+        worker_task = self.session.spawn_background_task(
             self._run_worker(
                 task_id=task_id,
                 agent_role=agent_role,
                 objective=objective,
                 model_name=model_name,
                 allowed_tools=allowed_tools,
-            )
+            ),
+            label=f"{agent_role}:{task_id[:8]}",
         )
         self.active_workers[task_id] = worker_task
-        self.session.spawn_background_task(worker_task, label=f"{agent_role}:{task_id[:8]}")
         return task_id
 
     async def cancel_worker(self, task_id: str) -> bool:
@@ -361,7 +365,7 @@ class SubAgentOrchestrator:
             "timestamp_ms": int(time.time() * 1000),
             "session_id": self.session.session_id,
             "task_id": task_id,
-            "parent_task_id": meta.get("parent_task_id"),
+            "parent_task_id": meta.get("parent_task_id") or "",
             "agent_role": meta.get("agent_role", "general"),
             "model_name": meta.get("model_name", "ARIA-27B-Multimodal"),
             "status": status,
@@ -398,16 +402,20 @@ class SubAgentOrchestrator:
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": objective},
         ]
-
+        
         blocked = {"spawn_subagent", "check_subagent_status", "cancel_subagent", "ask_clarification"}
         tools = [
             t
             for t in self.mcp.openai_tools
             if t["function"]["name"] not in blocked
+            and (
+                t["function"]["name"] not in ROLE_RESTRICTED_TOOLS
+                or agent_role in ROLE_RESTRICTED_TOOLS[t["function"]["name"]]
+            )
             and (not allowed_tools or t["function"]["name"] in allowed_tools)
         ]
 
-        max_steps = 8
+        max_steps = 100
         tokens_est = max(1, (len(sys_prompt) + len(objective)) // 4)
 
         try:

@@ -829,9 +829,9 @@ class AgentSession:
                                 content=user_reply,
                                 tool_call_id=tc["id"],
                             )
-
-                        elif tc["name"] in mcp_manager.tool_to_server:
-                            await self.emit("status_update", content=f"Running MCP tool: {tc['name']}...")
+                            
+                        elif mcp_manager.is_known_tool(tc["name"]):
+                            await self.emit("status_update", content=f"Running tool: {tc['name']}...")
                             result = await mcp_manager.execute_tool(tc["name"], tc["arguments"])
                             await self.emit("tool_result", tool_call_id=tc["id"], name=tc["name"], result=result)
                             async with self.history_lock:
@@ -841,12 +841,7 @@ class AgentSession:
                                     "content": result,
                                 })
                             self.schedule_metadata_emit(include_active_draft=False)
-
-                            await self.record_turn(
-                                role="tool",
-                                content=result,
-                                tool_call_id=tc["id"],
-                            )
+                            await self.record_turn(role="tool", content=result, tool_call_id=tc["id"])
 
                         elif tc["name"] in LLAMA_SERVER_TOOL_NAMES:
                             await self.emit("status_update", content=f"Running server tool: {tc['name']}...")
@@ -901,8 +896,8 @@ class AgentSession:
         except Exception as err:
             await self.emit("error", message=str(err))
         finally:
-            heartbeat.cancel()
             self.orchestrator.reset_context(token)
+            heartbeat.cancel()
 
 @app.websocket("/ws")
 async def websocket_endpoint(

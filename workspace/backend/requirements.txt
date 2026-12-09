@@ -12,3 +12,4 @@ fastmcp
 asyncpg
 redis
 python-dotenv
+bs4

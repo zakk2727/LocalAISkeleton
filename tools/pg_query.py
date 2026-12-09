@@ -31,7 +31,7 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, "/ai-platform/utils")
-from utils.pg_conn import connect, PG_STATEMENT_TIMEOUT_MS  # noqa: E402
+from pg_conn import connect, PG_STATEMENT_TIMEOUT_MS  # noqa: E402
 
 AUDIT_LOG = "/ai-platform/logs/pg_query_audit.log"
 SELECT_START = {"SELECT", "WITH", "VALUES", "TABLE"}

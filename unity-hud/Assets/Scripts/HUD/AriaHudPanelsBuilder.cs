@@ -179,6 +179,10 @@ namespace ARIA.HUD
             cardGo.GetComponent<Image>().color = HeaderBg;
             AddOutline(cardGo);
 
+            // In CreateWorkerCardProcedural (AriaHudPanelsBuilder.cs):
+            var cardLe = cardGo.AddComponent<LayoutElement>();
+            cardLe.minHeight = 68f;
+
             var vlg = cardGo.GetComponent<VerticalLayoutGroup>();
             vlg.padding = new RectOffset(8, 8, 6, 6);
             vlg.spacing = 4f;
@@ -218,12 +222,15 @@ namespace ARIA.HUD
             var cancelLe = cancelBtn.gameObject.AddComponent<LayoutElement>();
             cancelLe.preferredWidth = 22f;
             cancelLe.preferredHeight = 18f;
+            // Inside CreateWorkerCardProcedural -> Row 2: Objective Text
             var objGo = new GameObject("ObjectiveText", typeof(RectTransform), typeof(TextMeshProUGUI));
             objGo.transform.SetParent(cardGo.transform, false);
             var objTmp = objGo.GetComponent<TextMeshProUGUI>();
             objTmp.fontSize = 10.5f;
             objTmp.color = TextWarm;
             objTmp.textWrappingMode = TextWrappingModes.Normal;
+            objTmp.maxVisibleLines = 3;
+            objTmp.overflowMode = TextOverflowModes.Ellipsis;
             var sliderGo = new GameObject("ProgressBar", typeof(RectTransform), typeof(Image), typeof(Slider), typeof(LayoutElement));
             sliderGo.transform.SetParent(cardGo.transform, false);
             sliderGo.GetComponent<Image>().color = new Color32(10, 7, 4, 255);

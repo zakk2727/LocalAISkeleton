@@ -69,6 +69,7 @@ namespace ARIA.HUD
         private readonly Dictionary<string, SubAgentNodeView> _activeWorkerCards = new Dictionary<string, SubAgentNodeView>();
         private string _inspectedTaskId;
         private Coroutine _tracePollCoroutine;
+        private string _lastSyncedSessionId;
 
         private class AssistantTurnBlock
         {
@@ -103,10 +104,9 @@ namespace ARIA.HUD
                 subAgentTraceDrawer.SetActive(false);
             }
 
-            ActiveSessionId = PlayerPrefs.GetString("aria_session_id", Guid.NewGuid().ToString());
+            //ActiveSessionId = PlayerPrefs.GetString("aria_session_id", Guid.NewGuid().ToString());
             StartCoroutine(FetchModelsRoutine());
             StartCoroutine(FetchConversationsRoutine());
-            StartCoroutine(HydrateSessionAgentsRoutine(ActiveSessionId));
         }
 
         private void Update()
@@ -201,7 +201,6 @@ namespace ARIA.HUD
         public void StartNewConversation()
         {
             ActiveSessionId = Guid.NewGuid().ToString();
-            PlayerPrefs.SetString("aria_session_id", ActiveSessionId);
             ClearTranscript();
             ClearSubAgentCards();
             CloseSubAgentTraceDrawer();
@@ -209,14 +208,7 @@ namespace ARIA.HUD
             _startNewPassBlock = false;
             SetStatus("NEW SESSION // READY", AriaOrbitalRings.CoreState.Idle);
 
-            string payload = JsonUtility.ToJson(new SwitchSessionPayload
-            {
-                type = "switch_session",
-                session_id = ActiveSessionId
-            });
-
-            if (wsClient != null)
-                wsClient.SendRawJson(payload);
+            SendSwitchSessionIfNeeded(ActiveSessionId);
         }
 
         public void RequestSubAgentSync()
@@ -241,18 +233,23 @@ namespace ARIA.HUD
                 case "session_init":
                     if (!string.IsNullOrEmpty(env.session_id))
                     {
-                        bool changed = ActiveSessionId != env.session_id;
-                        ActiveSessionId = env.session_id;
-                        PlayerPrefs.SetString("aria_session_id", ActiveSessionId);
                         SetStreamingState(false);
                         SetStatus("ONLINE // READY", AriaOrbitalRings.CoreState.Idle);
-                        if (changed)
+
+                        // If Unity already has an active session from PlayerPrefs/history, sync backend to it
+                        if (!string.IsNullOrEmpty(ActiveSessionId) && ActiveSessionId != env.session_id)
                         {
-                            ClearSubAgentCards();
+                            SendSwitchSessionIfNeeded(ActiveSessionId);
                             StartCoroutine(HydrateSessionAgentsRoutine(ActiveSessionId));
+                        }
+                        else
+                        {
+                            ActiveSessionId = env.session_id;
+                            _lastSyncedSessionId = env.session_id;
                         }
                     }
                     break;
+
 
                 case "metadata":
                     UpdateTelemetryUI(rawJson);
@@ -289,7 +286,7 @@ namespace ARIA.HUD
                     SetStatus("ARIA // STREAMING", AriaOrbitalRings.CoreState.Speaking);
                     _activeTurnBlock.contentBuffer.Append(env.chunk);
                     _activeTurnBlock.contentText.text = SanitizeForTmp(_activeTurnBlock.contentBuffer.ToString());
-                    //ScrollTranscriptToBottom();
+                    ScrollTranscriptToBottom();
                     break;
 
                 case "tool_call":
@@ -379,6 +376,16 @@ namespace ARIA.HUD
         // --- Sub-Agent UI & Telemetry Methods ---
         private void UpsertWorkerCard(SubAgentUpdateEvent evt, bool snapProgress = false)
         {
+            Debug.Log($"[SubAgentUI] Upsert session={evt?.session_id} task={evt?.task_id} status={evt?.status} contentNull={subAgentsListContent == null} factoryNull={onCreateWorkerCard == null}");
+
+            if (evt == null || string.IsNullOrEmpty(evt.task_id)) return;
+
+            // Ignore events belonging to a different session
+            if (!string.IsNullOrEmpty(evt.session_id) && evt.session_id != ActiveSessionId)
+            {
+                return;
+            }
+
             if (_activeWorkerCards.TryGetValue(evt.task_id, out SubAgentNodeView existing) && existing == null)
             {
                 _activeWorkerCards.Remove(evt.task_id);
@@ -389,7 +396,7 @@ namespace ARIA.HUD
                 existing.ApplyState(evt, snapProgress);
                 return;
             }
-            if (snapProgress && evt.IsTerminal) return;
+            //if (snapProgress && evt.IsTerminal) return;
             if (subAgentsListContent == null || onCreateWorkerCard == null) return;
             SubAgentNodeView card = onCreateWorkerCard.Invoke(subAgentsListContent);
             if (card == null) return;
@@ -399,6 +406,10 @@ namespace ARIA.HUD
                 worker => OpenSubAgentTraceDrawer(worker)
             );
             _activeWorkerCards[evt.task_id] = card;
+
+            // At the end of UpsertWorkerCard (AriaHudFeatureManager.cs):
+            if (subAgentsListContent != null)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(subAgentsListContent);
         }
         private void ClearSubAgentCards()
         {
@@ -436,12 +447,23 @@ namespace ARIA.HUD
             using (UnityWebRequest req = UnityWebRequest.Get(url))
             {
                 yield return req.SendWebRequest();
-                if (req.result != UnityWebRequest.Result.Success) yield break;
+                if (req.result != UnityWebRequest.Result.Success)
+                {
+                    Debug.LogWarning($"[SubAgentUI] Hydrate failed: {req.error} ({url})");
+                    yield break;
+                }
+                Debug.Log($"[SubAgentUI] Hydrate response: {req.downloadHandler.text}");
+
+                if (sessionId != ActiveSessionId) yield break;
+
                 SubAgentHydrationResponse payload = JsonUtility.FromJson<SubAgentHydrationResponse>(req.downloadHandler.text);
                 if (payload?.workers != null)
                 {
                     for (int i = 0; i < payload.workers.Count; i++)
+                    {
+                        payload.workers[i].session_id = sessionId;
                         UpsertWorkerCard(payload.workers[i], snapProgress: true);
+                    }
                 }
             }
         }
@@ -532,17 +554,21 @@ namespace ARIA.HUD
         }
         public IEnumerator LoadConversationRoutine(string sessionId)
         {
+
+            ActiveSessionId = sessionId;
+            ClearTranscript();
+            ClearSubAgentCards();
+            CloseSubAgentTraceDrawer();
+            _activeTurnBlock = null;
+
+            StartCoroutine(HydrateSessionAgentsRoutine(sessionId));
+
             string url = httpBaseUrl + "/conversations/" + UnityWebRequest.EscapeURL(sessionId);
             using (UnityWebRequest req = UnityWebRequest.Get(url))
             {
                 yield return req.SendWebRequest();
                 if (req.result != UnityWebRequest.Result.Success) yield break;
-                ActiveSessionId = sessionId;
-                PlayerPrefs.SetString("aria_session_id", ActiveSessionId);
-                ClearTranscript();
-                ClearSubAgentCards();
-                CloseSubAgentTraceDrawer();
-                _activeTurnBlock = null;
+
                 ConversationHistoryResponse history = JsonUtility.FromJson<ConversationHistoryResponse>(req.downloadHandler.text);
                 if (history != null && history.turns != null)
                 {
@@ -585,13 +611,7 @@ namespace ARIA.HUD
                         }
                     }
                 }
-                string payload = JsonUtility.ToJson(new SwitchSessionPayload
-                {
-                    type = "switch_session",
-                    session_id = sessionId
-                });
-                if (wsClient != null)
-                    wsClient.SendRawJson(payload);
+                SendSwitchSessionIfNeeded(ActiveSessionId);
                 ScrollTranscriptToBottom();
             }
         }
@@ -960,6 +980,18 @@ namespace ARIA.HUD
             }
         }
 
+        private void SendSwitchSessionIfNeeded(string sessionId)
+        {
+            if (wsClient == null || string.IsNullOrEmpty(sessionId) || _lastSyncedSessionId == sessionId)
+                return;
+            _lastSyncedSessionId = sessionId;
+            wsClient.SendRawJson(JsonUtility.ToJson(new SwitchSessionPayload
+            {
+                type = "switch_session",
+                session_id = sessionId
+            }));
+        }
+
         [Serializable] private class OutgoingPromptPayload { public string session_id; public string prompt; public string model_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
@@ -1007,11 +1039,11 @@ namespace ARIA.HUD
         private float _targetProgress;
         private float _displayedProgress;
         private float _localElapsedSeconds;
-        private float _terminalTimer;
+        //private float _terminalTimer;
         private bool _isPinned;
         private Action<string> _onCancelRequested;
         private Action<AriaHudFeatureManager.SubAgentUpdateEvent> _onInspectRequested;
-        private const float AutoDismissSeconds = 10f;
+        //private const float AutoDismissSeconds = 10f;
         public void BindProceduralReferences(TMP_Text roleTitle, TMP_Text objective, TMP_Text currentStep, TMP_Text stats, Slider slider, Image fill, Image dot, CanvasGroup cg, Button inspectBtn, Button cancelBtn, Button pinBtn)
         {
             _roleTitleText = roleTitle;
@@ -1089,11 +1121,13 @@ namespace ARIA.HUD
                 _displayedProgress = Mathf.Lerp(_displayedProgress, _targetProgress, Time.deltaTime * 8f);
                 _progressSlider.value = _displayedProgress;
             }
+            
             if (!_latestState.IsTerminal)
             {
                 _localElapsedSeconds += Time.deltaTime;
                 RefreshStatsLabel();
             }
+            /*
             else if (!_isPinned)
             {
                 _terminalTimer += Time.deltaTime;
@@ -1104,6 +1138,7 @@ namespace ARIA.HUD
                 if (_terminalTimer >= AutoDismissSeconds)
                     Destroy(gameObject);
             }
+            */
         }
         private void RefreshStatsLabel()
         {
@@ -1116,7 +1151,7 @@ namespace ARIA.HUD
         private void TogglePin()
         {
             _isPinned = !_isPinned;
-            _terminalTimer = 0f;
+            //_terminalTimer = 0f;
             if (_canvasGroup != null) _canvasGroup.alpha = 1f;
             var btnTxt = _pinButton != null ? _pinButton.GetComponentInChildren<TMP_Text>() : null;
             if (btnTxt != null) btnTxt.text = _isPinned ? "PIN*" : "PIN";

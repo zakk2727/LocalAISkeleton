@@ -11,6 +11,8 @@ import docker
 
 from fastmcp import FastMCP
 
+from wikipedia_tool import search_wikipedia
+
 mcp = FastMCP("ARIA-tools")
 
 MEMORY_STORE_CLI = "/ai-platform/tools/memory_store.py"
@@ -23,6 +25,7 @@ CHECKPOINT_PATH = os.path.join(WORKSPACE_DIR, "_checkpoint.json")
 NOTES_DIR = os.path.join(WORKSPACE_DIR, "notes/")
 TMP_DIR = os.path.join(WORKSPACE_DIR, "tmp/")
 
+@mcp.tool()(search_wikipedia)
 
 def _memory_run(*args: str) -> dict[str, Any]:
     """Run the memory_store CLI and parse its JSON output."""

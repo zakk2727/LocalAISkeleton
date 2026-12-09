@@ -80,12 +80,6 @@ public class AriaEventRouter : MonoBehaviour
                 continue;
             }
 
-            // Skip forwarding subagent telemetry to featureManager if it doesn't expect those event types
-            if (rawJson.Contains("\"subagent_update\"") || rawJson.Contains("\"subagent_sync\""))
-            {
-                continue;
-            }
-
             if (featureManager != null)
             {
                 featureManager.HandleBackendEvent(rawJson);

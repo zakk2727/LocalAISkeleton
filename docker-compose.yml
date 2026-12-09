@@ -253,3 +253,17 @@ services:
         limits:
           cpus: '2.0'
           memory: 2G
+
+  # 10. OFFLINE WIKIPEDIA FALLBACK (Kiwix ZIM Server)
+  kiwix:
+    <<: *common-base
+    image: ghcr.io/kiwix/kiwix-serve:latest
+    container_name: kiwix-server
+    volumes:
+      - /mnt/d/DATASETS/KIWIX:/data
+    command: '*.zim'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
