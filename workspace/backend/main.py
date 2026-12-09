@@ -22,6 +22,7 @@ import re
 import httpx
 
 from agent.orchestrator import SubAgentOrchestrator
+from metrics_router import router as metrics_router
 
 TTS_BASE_URL = os.getenv("TTS_BASE_URL", "http://aria-tts-engine:8880")
 TTS_VOICE = os.getenv("TTS_VOICE", "af_heart")
@@ -46,6 +47,8 @@ app = FastAPI(lifespan=lifespan)
 
 # Allow the frontend to connect
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"],)
+app.include_router(metrics_router)
+
 
 # Initialize the processor
 processor = ContextProcessor()

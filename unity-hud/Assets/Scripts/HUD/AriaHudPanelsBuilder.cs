@@ -14,20 +14,85 @@ namespace ARIA.HUD
         private static readonly Color32 GoldBorder = new Color32(168, 100, 32, 190);
         private static readonly Color32 TextWarm = new Color32(245, 214, 168, 255);
 
+        [Header("3D Room Configuration")]
+        [SerializeField] private Transform roomCenter; // Assign AriaCore or WorldHudRoom (0,0,0)
+        [SerializeField] private Camera mainCamera;
+        [SerializeField] private float roomRadius = 16f;
+        [SerializeField] private float canvasWorldScale = 0.029f;
+
+        public RectTransform FrontStationRoot { get; private set; }
+        public RectTransform RightDashboardsRoot { get; private set; }
+        public RectTransform RearReserveRoot { get; private set; }
+        public RectTransform LeftAdminRoot { get; private set; }
+
         private AriaHudFeatureManager _mgr;
 
         private void Awake()
         {
             _mgr = GetComponent<AriaHudFeatureManager>();
-            BuildTopControls();
-            BuildSessionsDrawer();
-            BuildTelemetryDrawer();
-            BuildTranscriptDrawer();
-            BuildSubAgentDrawer();
-            BuildSubAgentTraceDrawer();
+            if (mainCamera == null) mainCamera = Camera.main;
+
+            if (roomCenter == null)
+            {
+                var found = GameObject.Find("WorldHudRoom");
+                if (found != null) roomCenter = found.transform;
+            }
+
+            // 1. Spawn the 4 curved/angled 3D walls around AriaCore
+            FrontStationRoot = CreateStationCanvas("Station_01_FrontCore", 0f);
+            RightDashboardsRoot = CreateStationCanvas("Station_02_RightDashboards", 90f);
+            RearReserveRoot = CreateStationCanvas("Station_03_RearReserve", 180f);
+            LeftAdminRoot = CreateStationCanvas("Station_04_LeftAdmin", -90f);
+
+            // 2. Keep persistent controls on the Screen-Space Overlay (this.transform)
+            BuildTopControls(transform);
+
+            // 3. Build existing drawers onto the Front 3D Wall (FrontStationRoot)
+            BuildSessionsDrawer(FrontStationRoot);
+            BuildTelemetryDrawer(FrontStationRoot);
+            BuildTranscriptDrawer(FrontStationRoot);
+            BuildSubAgentDrawer(FrontStationRoot);
+            BuildSubAgentTraceDrawer(FrontStationRoot);
+
+            // 4. Add placeholder headers on Right & Left walls so you can verify swiping immediately
+            BuildStationPlaceholder(RightDashboardsRoot, "SECTOR 02 // STACK & GPU TELEMETRY");
+            BuildStationPlaceholder(LeftAdminRoot, "SECTOR 04 // SYSTEM ADMIN CONSOLE");
+            BuildStationPlaceholder(RearReserveRoot, "SECTOR 03 // AUXILIARY BAY");
         }
 
-        private void BuildTopControls()
+        private RectTransform CreateStationCanvas(string stationName, float yawDegrees)
+        {
+            Transform parent = roomCenter != null ? roomCenter : null;
+            GameObject canvasGo = new GameObject(stationName, typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
+            if (parent != null) canvasGo.transform.SetParent(parent, false);
+
+            Canvas canvas = canvasGo.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvas.worldCamera = mainCamera;
+
+            // Enable click & scroll raycasting in 3D space
+            GraphicRaycaster raycaster = canvasGo.GetComponent<GraphicRaycaster>();
+            raycaster.ignoreReversedGraphics = true;
+
+            RectTransform rt = canvasGo.GetComponent<RectTransform>();
+            rt.sizeDelta = new Vector2(1920f, 1080f);
+            rt.localScale = Vector3.one * canvasWorldScale;
+
+            // Position on a circle of `roomRadius` around (0,0,0) and face outward from center (toward the orbiting camera)
+            Quaternion rot = Quaternion.Euler(0f, yawDegrees, 0f);
+            rt.localPosition = rot * (Vector3.forward * roomRadius);
+            rt.localRotation = rot;
+
+            return rt;
+        }
+
+        private void BuildStationPlaceholder(Transform stationParent, string headerTitle)
+        {
+            CreateDrawerOnParent(stationParent, "PlaceholderDrawer", headerTitle,
+                new Vector2(0.5f, 0.5f), new Vector2(0f, 280f), new Vector2(540f, 64f), out _);
+        }
+
+        private void BuildTopControls(Transform parent)
         {
             // Top-Left Model Dropdown (below header rule)
             var ddGo = new GameObject("ModelDropdown", typeof(RectTransform), typeof(Image), typeof(TMP_Dropdown));
@@ -79,9 +144,9 @@ namespace ARIA.HUD
 
         }
 
-        private void BuildSessionsDrawer()
+        private void BuildSessionsDrawer(Transform parent)
         {
-            var panel = CreateDrawer("SessionsDrawer", "THREADS // HISTORY",
+            var panel = CreateDrawerOnParent(parent, "SessionsDrawer", "THREADS // HISTORY",
                 new Vector2(0f, 1f), new Vector2(36f, -92f), new Vector2(240f, 260f), out RectTransform body);
 
             // "+ NEW THREAD" button
@@ -95,9 +160,9 @@ namespace ARIA.HUD
             _mgr.allPanels.Add(panel);
         }
 
-        private void BuildTelemetryDrawer()
+        private void BuildTelemetryDrawer(Transform parent)
         {
-            var panel = CreateDrawer("TelemetryDrawer", "CONTEXT // TELEMETRY",
+            var panel = CreateDrawerOnParent(parent, "TelemetryDrawer", "CONTEXT // TELEMETRY",
                 new Vector2(1f, 1f), new Vector2(-36f, -92f), new Vector2(260f, 320f), out RectTransform body);
 
             var statsGo = new GameObject("StatsText", typeof(RectTransform), typeof(TextMeshProUGUI));
@@ -125,9 +190,9 @@ namespace ARIA.HUD
             _mgr.allPanels.Add(panel);
         }
 
-        private void BuildSubAgentDrawer()
+        private void BuildSubAgentDrawer(Transform parent)
         {
-            var panel = CreateDrawer("SubAgentDrawer", "SUB-AGENTS // WORKERS",
+            var panel = CreateDrawerOnParent(parent, "SubAgentDrawer", "SUB-AGENTS // WORKERS",
                 new Vector2(1f, 1f), new Vector2(-36f, -424f), new Vector2(260f, 320f), out RectTransform body);
 
             CreateScrollArea(body, new Vector2(8f, 8f), new Vector2(-8f, -8f), out RectTransform workerContent);
@@ -136,9 +201,9 @@ namespace ARIA.HUD
             _mgr.allPanels.Add(panel);
         }
 
-        private void BuildSubAgentTraceDrawer()
+        private void BuildSubAgentTraceDrawer(Transform parent)
         {
-            var panel = CreateDrawer("SubAgentTraceDrawer", "WORKER // TRACE LOG",
+            var panel = CreateDrawerOnParent(parent, "SubAgentTraceDrawer", "WORKER // TRACE LOG",
                 new Vector2(1f, 1f), new Vector2(-308f, -424f), new Vector2(360f, 320f), out RectTransform body);
 
             var headerLabel = panel.transform.Find("Header/Title").GetComponent<TextMeshProUGUI>();
@@ -161,9 +226,9 @@ namespace ARIA.HUD
             _mgr.subAgentTraceCloseBtn = headerCloseBtn;
         }
 
-        private void BuildTranscriptDrawer()
+        private void BuildTranscriptDrawer(Transform parent)
         {
-            var panel = CreateDrawer("TranscriptDrawer", "STREAM // TRANSCRIPT",
+            var panel = CreateDrawerOnParent(parent, "TranscriptDrawer", "STREAM // TRANSCRIPT",
                 new Vector2(0f, 0f), new Vector2(36f, 96f), new Vector2(540f, 340f), out RectTransform body);
 
             var scroll = CreateScrollArea(body, new Vector2(10f, 10f), new Vector2(-10f, -8f), out RectTransform content);
@@ -290,10 +355,15 @@ namespace ARIA.HUD
 
         // --- UI Primitives ---
 
-        private HudCollapsiblePanel CreateDrawer(string name, string title, Vector2 anchor, Vector2 pos, Vector2 size, out RectTransform bodyRt)
+        public HudCollapsiblePanel CreateDrawer(string name, string title, Vector2 anchor, Vector2 pos, Vector2 size, out RectTransform bodyRt)
+        {
+            return CreateDrawerOnParent(transform, name, title, anchor, pos, size, out bodyRt);
+        }
+
+        public HudCollapsiblePanel CreateDrawerOnParent(Transform parent, string name, string title, Vector2 anchor, Vector2 pos, Vector2 size, out RectTransform bodyRt)
         {
             GameObject root = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(HudCollapsiblePanel));
-            root.transform.SetParent(transform, false);
+            root.transform.SetParent(parent, false);
             RectTransform rt = root.GetComponent<RectTransform>();
             rt.anchorMin = anchor;
             rt.anchorMax = anchor;
@@ -352,8 +422,9 @@ namespace ARIA.HUD
 
             return panel;
         }
+        
 
-        private ScrollRect CreateScrollArea(Transform parent, Vector2 offsetMin, Vector2 offsetMax, out RectTransform contentRt)
+        public ScrollRect CreateScrollArea(Transform parent, Vector2 offsetMin, Vector2 offsetMax, out RectTransform contentRt)
         {
             GameObject scrollGo = new GameObject("ScrollView", typeof(RectTransform), typeof(ScrollRect), typeof(RectMask2D));
             scrollGo.transform.SetParent(parent, false);
@@ -388,7 +459,7 @@ namespace ARIA.HUD
             return sr;
         }
 
-        private Button CreateButton(Transform parent, string name, string label, Vector2 anchor, Vector2 pos, Vector2 size)
+        public Button CreateButton(Transform parent, string name, string label, Vector2 anchor, Vector2 pos, Vector2 size)
         {
             GameObject go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button));
             go.transform.SetParent(parent, false);
