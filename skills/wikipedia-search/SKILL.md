@@ -1,5 +1,5 @@
 ---
-name: wikipedia-research
+name: wikipedia-search
 description: Progressive encyclopedic lookup and section-level fact verification using English Wikipedia with automatic offline Kiwix ZIM failover.
 tools:
   - search_wikipedia
