@@ -84,6 +84,7 @@ ORCHESTRATOR_TOOLS = [
 
 ROLE_RESTRICTED_TOOLS = {
     "search_wikipedia": {"researcher"},
+    "extract_wikipedia_tables": {"researcher"},
 }
 
 def _parse_uuid(val: Optional[str]) -> Optional[uuid.UUID]:
@@ -154,16 +155,6 @@ class SubAgentOrchestrator:
                     return json.dumps({"error": f"Invalid task_id '{raw_tid}'. Pass the exact UUID returned by spawn_subagent."})
                 ok = await orch.cancel_worker(raw_tid)
                 return json.dumps({"task_id": raw_tid, "cancelled": ok})
-
-            if tool_name == "check_subagent_status":
-                workers = await cls.get_session_workers(
-                    orch.session.session_id, task_id=args.get("task_id")
-                )
-                return json.dumps({"workers": workers})
-
-            if tool_name == "cancel_subagent":
-                ok = await orch.cancel_worker(args.get("task_id", ""))
-                return json.dumps({"task_id": args.get("task_id"), "cancelled": ok})
 
             return json.dumps({"error": f"Unhandled orchestrator tool: {tool_name}"})
 
@@ -374,22 +365,21 @@ class SubAgentOrchestrator:
     async def _record_step_event(
         self, task_id: str, step_num: int, event_type: str, tool_name: str = "", payload: Optional[Dict[str, Any]] = None
     ) -> None:
-        """Best-effort insert into agent_task_events if the optional 3NF audit table exists."""
         try:
             await db.execute(
                 """
                 INSERT INTO public.agent_task_events (task_id, step_num, event_type, tool_name, payload)
-                VALUES ($1, $2, $3, $4, $5)
+                VALUES ($1, $2, $3, $4, $5::jsonb)
                 """,
                 uuid.UUID(task_id),
                 step_num,
                 event_type,
                 tool_name or None,
-                payload or {},
+                json.dumps(payload or {}),
             )
-        except Exception:
-            # Ignore if optional agent_task_events table has not been migrated
-            pass
+        except Exception as exc:
+            print(f"[ARIA-ORCH] Step event insert failed ({event_type}): {exc}")
+
 
     async def _broadcast_state(
         self,

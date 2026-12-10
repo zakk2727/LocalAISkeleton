@@ -408,10 +408,18 @@ class AgentSession:
 
         def _on_done(t: asyncio.Task):
             self.bg_tasks.discard(t)
-            if not t.cancelled():
-                exc = t.exception()
-                summary = f"Background task '{label}' failed: {exc}" if exc else f"Background task '{label}' completed: {t.result()}"
-                self.inbox.put_nowait({"type": "system_impulse", "prompt": f"[BACKGROUND_EVENT] {summary}",})
+            if t.cancelled():
+                return
+            exc = t.exception()
+            summary = (
+                f"Sub-agent '{label}' failed: {exc}"
+                if exc
+                else f"Sub-agent '{label}' completed with result:\n{t.result()}"
+            )
+            self.inbox.put_nowait({
+                "type": "background_result",
+                "prompt": f"[SUBAGENT_RESULT] {summary}",
+            })
 
         task.add_done_callback(_on_done)
         
@@ -970,25 +978,52 @@ async def websocket_endpoint(
                 await session.barge_in()
 
             await session.inbox.put(msg)
-
+            
     async def worker():
         while True:
             msg = await session.inbox.get()
-
-            # Coalesce rapid follow-up messages arriving within 250ms
-            await asyncio.sleep(0.25)
-            merged_prompts = [msg.get("prompt", "")]
-            while not session.inbox.empty():
-                next_msg = session.inbox.get_nowait()
-                if next_msg.get("prompt"):
-                    merged_prompts.append(next_msg["prompt"])
-            combined_prompt = "\n".join(p for p in merged_prompts if p).strip()
+            msg_type = msg.get("type", "user")
 
             default_model = settings.instances[0].name if settings.instances else "default"
             model_name = msg.get("model_name") or default_model
 
-            if msg.get("type") == "system_impulse":
-                await session.run_spontaneous_impulse(combined_prompt, model_name)
+            # 1. Spontaneous idle check-ins stay isolated and never pollute history if silent
+            if msg_type == "system_impulse":
+                prompt = (msg.get("prompt") or "").strip()
+                if prompt:
+                    await session.run_spontaneous_impulse(prompt, model_name)
+                continue
+
+            # 2. Sub-agent completion results trigger a real turn so ARIA synthesizes the output
+            if msg_type == "background_result":
+                bg_prompt = (msg.get("prompt") or "").strip()
+                if not bg_prompt:
+                    continue
+                session.state = SessionState.STREAMING
+                session.dialogue_task = asyncio.create_task(
+                    session.run_turn(bg_prompt, model_name)
+                )
+                try:
+                    await session.dialogue_task
+                finally:
+                    session.state = SessionState.IDLE
+                    session.touch_activity()
+                continue
+
+            # 3. Normal user messages: coalesce rapid follow-ups arriving within 250ms
+            await asyncio.sleep(0.25)
+            merged_prompts = [msg.get("prompt", "")]
+            while not session.inbox.empty():
+                peek = session.inbox.get_nowait()
+                if peek.get("type") in ("system_impulse", "background_result"):
+                    # Re-queue non-user events so they run on the next loop pass cleanly
+                    session.inbox.put_nowait(peek)
+                    break
+                if peek.get("prompt"):
+                    merged_prompts.append(peek["prompt"])
+
+            combined_prompt = "\n".join(p for p in merged_prompts if p).strip()
+            if not combined_prompt and not msg.get("attachments"):
                 continue
 
             session.state = SessionState.STREAMING

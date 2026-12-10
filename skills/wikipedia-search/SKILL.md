@@ -3,6 +3,7 @@ name: wikipedia-search
 description: Progressive encyclopedic lookup and section-level fact verification using English Wikipedia with automatic offline Kiwix ZIM failover.
 tools:
   - search_wikipedia
+  - extract_wikipedia_tables
 roles:
   - core
   - researcher
@@ -25,6 +26,14 @@ Always follow a progressive two-step retrieval pattern to keep context usage low
 2. **Step 2 — Drill Into Relevant Sections Only:**
    * If the lead summary does not contain the specific detail you need, call `search_wikipedia(query="<Exact Topic>", section="<Section Name>")` using one of the headings listed in `Available sections`.
    * Limit section drill-downs to 1–2 targeted headings per topic rather than pulling the entire article.
+
+3. **Step 3 — Handle Parent Articles & Disambiguation:**
+   * Because `search_wikipedia` performs full-text matching, searching for a secondary character or sub-topic (e.g., `"Darth Zannah"`) may return the parent article (`Darth Bane`) along with `Other matching articles: ...`.
+   * Inspect `Available sections:` on that parent article to drill into the relevant section, or re-query using one of the titles listed under `Other matching articles:`.
+
+4. **Step 4 — Extract Large Data Tables to Disk:**
+   * When an article contains structured tables (e.g., timelines, release histories, statistics, or rosters), call `extract_wikipedia_tables(query="<Exact Topic>", section="<Optional Section>", output_format="csv")` instead of trying to read tabular data through prose search.
+   * The tool saves the table(s) to `/ai-platform/workspace/tmp/` and returns the file path and a 3-row preview so you can inspect or analyze the file without bloating context.
 
 ## 3. Query Formatting Rules
 * **Use canonical entity names:** Pass `"Linux"`, `"Apollo 11"`, or `"Python (programming language)"` rather than full conversational questions like `"When was Linux first released?"`.

@@ -11,7 +11,7 @@ import docker
 
 from fastmcp import FastMCP
 
-from wikipedia_tool import search_wikipedia
+from wikipedia_tool import search_wikipedia, extract_wikipedia_tables
 
 mcp = FastMCP("ARIA-tools")
 
@@ -26,6 +26,7 @@ NOTES_DIR = os.path.join(WORKSPACE_DIR, "notes/")
 TMP_DIR = os.path.join(WORKSPACE_DIR, "tmp/")
 
 @mcp.tool()(search_wikipedia)
+@mcp.tool()(extract_wikipedia_tables)
 
 def _memory_run(*args: str) -> dict[str, Any]:
     """Run the memory_store CLI and parse its JSON output."""
