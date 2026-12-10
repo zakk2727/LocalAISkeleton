@@ -1,8 +1,18 @@
 {
   "mcpServers": {
     "ARIA-tools": {
-      "command": "python3",
-      "args": ["/ai-platform/tools/skill_tools.py"]
+      "command": "docker",
+      "args": [
+        "exec",
+        "-i",
+        "-w",
+        "/ai-platform",
+        "-e",
+        "PYTHONPATH=/ai-platform",
+        "open-terminal",
+        "python3",
+        "/ai-platform/tools/skill_tools.py"
+      ]
     }
   }
 }

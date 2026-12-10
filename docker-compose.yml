@@ -43,8 +43,6 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
     volumes:
       - ./models:/models
-      - .:/ai-platform
-      - /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
     deploy:
       resources:
         limits:
@@ -99,18 +97,20 @@ services:
       --reranking 
       --pooling rank
 
-  # 2. DEDICATED EXECUTION SANDBOX (Builds React/Node apps, runs Python scripts)
+  # 2. DEDICATED EXECUTION SANDBOX 
   open-terminal:
     <<: *common-base
     build:
       context: .
       dockerfile: Dockerfile.sandbox
     container_name: open-terminal
-    env_file:
-      - .env
+    working_dir: /ai-platform
     environment:
       - PORT=8000
       - HOST=0.0.0.0
+    expose:
+      - "8000"
+      - "8002"
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - .:/ai-platform
@@ -128,7 +128,7 @@ services:
     image: qdrant/qdrant:latest
     container_name: qdrant
     ports:
-      - "6333:6333"
+      - "6333:6333"      
       - "6334:6334"
     expose:
       - 6333
@@ -209,13 +209,13 @@ services:
   backend:
     <<: *common-base
     build: 
-      context: ./workspace/backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     container_name: aria-ui-backend
+    working_dir: /ai-platform/backend    
     ports:
       - "8001:8001"
     volumes:
-      - ./workspace/backend:/app
       - .:/ai-platform
       - /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
       - /var/run/docker.sock:/var/run/docker.sock
@@ -224,6 +224,8 @@ services:
       - TTS_BASE_URL=http://aria-tts-engine:8880
       - TTS_VOICE=bf_isabella
     depends_on:
+      open-terminal:
+        condition: service_started
       postgres:
         condition: service_healthy
       redis:
@@ -234,12 +236,12 @@ services:
           cpus: '2.0'
           memory: 2G
 
-   # 8. React Frontend
+  # 8. React Frontend
   frontend:
     <<: *common-base
     build:
-      context: ./workspace/frontend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: frontend/Dockerfile
     container_name: aria-ui-frontend
     ports:
       - "3001:5173"

@@ -3,10 +3,17 @@ FROM ghcr.io/open-webui/open-terminal
 
 USER root
 
-# 1. Install system build tools
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/ai-platform
+
+WORKDIR /ai-platform
+
+# 1. Install system build tools & Postgres client libs
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
+    libpq-dev \
     python3 \
     python3-pip \
     python3-venv \
@@ -21,22 +28,11 @@ COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/nod
 # 3. Install latest Vite for React
 RUN npm install -g npm@latest create-vite
 
-# 1. Set the working directory inside the container
-WORKDIR /ai-platform
-
-# 2. Copy requirements.txt from your computer into the container
+# 4. Copy unified requirements.txt and install system-wide
 COPY requirements.txt .
-
-# 4. Copy wrapper entrypoint
-COPY agent/entrypoint.sh /usr/local/bin/mcp-entrypoint.sh
-RUN sed -i 's/\r$//' /usr/local/bin/mcp-entrypoint.sh && \
-    chmod 755 /usr/local/bin/mcp-entrypoint.sh
-
-# Verify Python Node, and npm
-RUN python3 --version && node --version && npm --version
-
 RUN python3 -m pip install --break-system-packages --no-cache-dir -r requirements.txt
 
-EXPOSE 8000 8090
+# Verify Python, Node, and npm
+RUN python3 --version && node --version && npm --version
 
-ENTRYPOINT ["/usr/local/bin/mcp-entrypoint.sh"]
+EXPOSE 8000 8090
