@@ -1,3 +1,4 @@
+import os
 import asyncio
 import json
 import time
@@ -5,14 +6,20 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 import redis.asyncio as redis
-from adapters.adapter import Adapter
+from adapters.adapter import Adapter, LLAMA_SERVER_TOOL_NAMES
 from core.database import db
 from mcp_manager import MCPToolManager
 from contextvars import ContextVar
+from dotenv import load_dotenv
 
 _active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar("_active_orchestrator", default=None)
 
-REDIS_URL = "redis://:secure_redis_password@redis-cache:6379/0"
+# Anchor to the canonical .env regardless of CWD (utils/ -> /ai-platform/).
+_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_ENV_PATH)
+
+_REDIS_PASS = os.getenv("REDIS_PASSWORD")
+REDIS_URL = f"redis://:{_REDIS_PASS}@redis-cache:6379/0"
 
 SUBAGENT_PROFILES = {
     "researcher": (
@@ -79,6 +86,14 @@ ROLE_RESTRICTED_TOOLS = {
     "search_wikipedia": {"researcher"},
 }
 
+def _parse_uuid(val: Optional[str]) -> Optional[uuid.UUID]:
+    if not val:
+        return None
+    try:
+        return uuid.UUID(str(val).strip())
+    except (ValueError, AttributeError):
+        return None
+
 class SubAgentOrchestrator:
     def __init__(self, session, mcp_manager: MCPToolManager):
         self.session = session
@@ -118,6 +133,27 @@ class SubAgentOrchestrator:
                     allowed_tools=args.get("allowed_tools"),
                 )
                 return json.dumps({"task_id": task_id, "status": "running"})
+            
+            if tool_name == "check_subagent_status":
+                raw_tid = args.get("task_id")
+                if raw_tid and _parse_uuid(raw_tid) is None:
+                    # Fallback: return all workers in this session if the model passed a role/label instead of a UUID
+                    workers = await cls.get_session_workers(orch.session.session_id)
+                    return json.dumps({
+                        "warning": f"'{raw_tid}' is not a valid task UUID; listing all session workers instead.",
+                        "workers": workers,
+                    })
+                workers = await cls.get_session_workers(
+                    orch.session.session_id, task_id=raw_tid
+                )
+                return json.dumps({"workers": workers})
+
+            if tool_name == "cancel_subagent":
+                raw_tid = args.get("task_id", "")
+                if _parse_uuid(raw_tid) is None:
+                    return json.dumps({"error": f"Invalid task_id '{raw_tid}'. Pass the exact UUID returned by spawn_subagent."})
+                ok = await orch.cancel_worker(raw_tid)
+                return json.dumps({"task_id": raw_tid, "cancelled": ok})
 
             if tool_name == "check_subagent_status":
                 workers = await cls.get_session_workers(
@@ -140,6 +176,10 @@ class SubAgentOrchestrator:
         
     @staticmethod
     async def get_task_events(task_id: str) -> List[Dict[str, Any]]:
+        parsed = _parse_uuid(task_id)
+        if parsed is None:
+            return []
+
         rows = await db.fetch(
             """
             SELECT id,
@@ -154,7 +194,7 @@ class SubAgentOrchestrator:
             WHERE task_id = $1
             ORDER BY id ASC
             """,
-            uuid.UUID(task_id),
+            parsed,
         )
         return [dict(r) for r in rows]
 
@@ -297,6 +337,10 @@ class SubAgentOrchestrator:
         return task_id
 
     async def cancel_worker(self, task_id: str) -> bool:
+        parsed = _parse_uuid(task_id)
+        if parsed is None:
+            return False
+
         task = self.active_workers.pop(task_id, None)
         if task and not task.done():
             task.cancel()
@@ -311,7 +355,7 @@ class SubAgentOrchestrator:
                 completed_at = NOW()
             WHERE task_id = $1 AND status IN ('queued', 'running')
             """,
-            uuid.UUID(task_id),
+            parsed,
         )
 
         await self._broadcast_state(
@@ -439,22 +483,34 @@ class SubAgentOrchestrator:
                     tokens_est,
                 )
                 await self._broadcast_state(task_id, "running", progress, step_label)
-
+                
                 assistant_chunks: List[str] = []
+                reasoning_chunks: List[str] = []
                 tool_calls: List[Dict[str, Any]] = []
 
                 async for event in Adapter.call_llm_events(model_name, history, tools=tools):
                     if event["type"] == "content":
                         assistant_chunks.append(event["chunk"])
+                    elif event["type"] == "reasoning":
+                        reasoning_chunks.append(event["chunk"])
                     elif event["type"] == "tool_call":
                         tool_calls.append(event["tool_call"])
 
                 reply = "".join(assistant_chunks).strip()
-                tokens_est += max(1, len(reply) // 4)
+                reasoning_text = "".join(reasoning_chunks).strip()
+                tokens_est += max(1, (len(reply) + len(reasoning_text)) // 4)
                 if task_id in self._worker_meta:
                     self._worker_meta[task_id]["tokens_used"] = tokens_est
 
                 if not tool_calls:
+                    if not reply and step_num < max_steps:
+                        history.append({
+                            "role": "user",
+                            "content": "Provide a clear, concise final summary of your findings now (no tool calls).",
+                        })
+                        continue
+
+                    final_summary = reply or reasoning_text or "(Sub-agent completed with no text output.)"
                     await db.execute(
                         """
                         UPDATE public.agent_task_ledger
@@ -469,18 +525,20 @@ class SubAgentOrchestrator:
                         WHERE task_id = $1
                         """,
                         task_uuid,
-                        reply,
+                        final_summary,
                         tokens_est,
                     )
-                    await self._record_step_event(task_id, step_num, "completion", payload={"summary": reply[:1000]})
+                    await self._record_step_event(
+                        task_id, step_num, "completion", payload={"summary": final_summary[:1000]}
+                    )
                     await self._broadcast_state(
                         task_id=task_id,
                         status="completed",
                         progress_pct=100,
                         current_step="Completed",
-                        result_summary=reply,
+                        result_summary=final_summary,
                     )
-                    return reply
+                    return final_summary
 
                 formatted_tcs = [
                     {
@@ -519,11 +577,15 @@ class SubAgentOrchestrator:
                         current_step=tool_label,
                         active_tool=tool_name,
                     )
-                    await self._record_step_event(
-                        task_id, step_num, "tool_call", tool_name=tool_name, payload={"arguments": tc["arguments"]}
-                    )
+                    await self._record_step_event(task_id, step_num, "tool_call", tool_name=tool_name, payload={"arguments": tc["arguments"]})
 
-                    res = await self.mcp.execute_tool(tool_name, tc["arguments"])
+                    if self.mcp.is_known_tool(tool_name):
+                        res = await self.mcp.execute_tool(tool_name, tc["arguments"])
+                    elif tool_name in LLAMA_SERVER_TOOL_NAMES:
+                        res = await Adapter.execute_llama_server_tool(model_name, tool_name, tc["arguments"], cwd="/ai-platform")
+                    else:
+                        res = json.dumps({"error": f"Unknown tool '{tool_name}'"})
+
                     if len(res) > 12000:
                         res = res[:12000] + "\n...[TRUNCATED]..."
 
@@ -584,7 +646,8 @@ class SubAgentOrchestrator:
     @staticmethod
     async def get_session_workers(session_id: str, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Fetches normalized worker rows formatted for GET /sessions/{session_id}/agents and check_subagent_status."""
-        if task_id:
+        parsed_tid = _parse_uuid(task_id)
+        if parsed_tid:
             rows = await db.fetch(
                 """
                 SELECT
@@ -607,7 +670,7 @@ class SubAgentOrchestrator:
                 ORDER BY id ASC
                 """,
                 session_id,
-                uuid.UUID(task_id),
+                parsed_tid,
             )
         else:
             rows = await db.fetch(

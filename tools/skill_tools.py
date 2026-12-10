@@ -128,24 +128,31 @@ def write_skill_file(
     # Prevent directory traversal outside ./skills/
     if not str(target_file).startswith(str(SKILLS_ROOT)):
         raise PermissionError("Path traversal detected. Writes must stay inside ./skills/.")
-
+    
     target_file.parent.mkdir(parents=True, exist_ok=True)
     target_file.write_text(content.strip() + "\n", encoding="utf-8")
-    return f"Successfully wrote {target_file.relative_to(Path.cwd())}"
+    return f"Successfully wrote {target_file.relative_to(SKILLS_ROOT.parent)}"
 
 @mcp.tool()
 def dump_to_tmp(name: str, content: str) -> str:
-    """
-    Write large blocks of data to the tmp directory to preserve context.
-    Returns the path of the file created.
-    """
-    # Sanitize name
-    clean_name = "".join([c for c in name if c.isalnum() or c in (' ', '.', '_')]).strip()
+    """Write large blocks of data to the tmp directory to preserve context."""
+    os.makedirs(TMP_DIR, exist_ok=True)
+    clean_name = "".join(c for c in name if c.isalnum() or c in ("-", ".", "_")).strip() or "dump"
     file_path = os.path.join(TMP_DIR, f"{clean_name}.md")
-    
-    with open(file_path, 'w') as f:
+    with open(file_path, "w", encoding="utf-8") as f:
         f.write(content)
-    
+    return file_path
+
+
+@mcp.tool()
+def add_note(content: str) -> str:
+    """Append content to today's note file in the notes directory."""
+    os.makedirs(NOTES_DIR, exist_ok=True)
+    today = datetime.now().strftime("%Y-%m-%d")
+    file_path = os.path.join(NOTES_DIR, f"{today}.md")
+    with open(file_path, "a", encoding="utf-8") as f:
+        f.write(f"### {datetime.now().strftime('%H:%M:%S')}\n")
+        f.write(content + "\n\n")
     return file_path
 
 @mcp.tool()
@@ -165,18 +172,6 @@ def update_checkpoint(key: str, value: Any) -> str:
         json.dump(data, f, indent=4)
     
     return CHECKPOINT_PATH
-
-@mcp.tool()
-def add_note(content: str) -> str:
-    """Append content to today's note file in the notes directory."""
-    today = datetime.now().strftime("%Y-%m-%d")
-    file_path = os.path.join(NOTES_DIR, f"{today}.md")
-    
-    with open(file_path, 'a') as f:
-        f.write(f"### {datetime.now().strftime('%H:%M:%S')}\n")
-        f.write(content + "\n\n")
-    
-    return file_path
     
 @mcp.tool()
 def pg_list_tables(schema: str = "public", pattern: str = None) -> Any:
@@ -323,58 +318,49 @@ def _cron_run(*args: str) -> Dict[str, Any]:
 
 @mcp.tool()
 def get_vram_usage() -> Dict[str, Any]:
-   
     """Collects VRAM usage via nvidia-smi, system memory via psutil, and active containers via the Docker SDK."""
-    
-    stats = {
-        "gpu_info": {},
+    stats: Dict[str, Any] = {
+        "gpu_info": [],
         "system_info": {},
-        "docker_info": []
+        "docker_info": [],
     }
 
     # 1. Fetch NVIDIA VRAM Info
     try:
-        # Querying name, total memory, and used memory
-        cmd = "nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader,nounit"
-        output = subprocess.check_output(cmd.split()).decode('utf-8').strip()
-        lines = output.split('\n')
-        
-        for line in lines:
-            parts = line.split(',')
+        cmd = ["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounit"]
+        output = subprocess.check_output(cmd, timeout=5).decode("utf-8").strip()
+        for line in output.splitlines():
+            parts = line.split(",")
             if len(parts) >= 3:
                 stats["gpu_info"].append({
                     "name": parts[0].strip(),
                     "total_mb": int(parts[1].strip()),
-                    "used_mb": int(parts[2].strip())
+                    "used_mb": int(parts[2].strip()),
                 })
     except Exception as e:
-        stats["gpu_error"] = f"nvidia-smi failed: {str(e)}"
+        stats["gpu_error"] = f"nvidia-smi failed: {e}"
 
     # 2. Fetch System RAM Info
     mem = psutil.virtual_memory()
     stats["system_info"] = {
         "total_mb": mem.total // (1024 * 1024),
         "used_mb": mem.used // (1024 * 1024),
-        "percent": mem.percent
+        "percent": mem.percent,
     }
 
     # 3. Fetch Docker Container Info
     try:
-        # Attempting connection via the standard socket; 
-        # if remote/bridged, it can be passed via base_url
-        client = docker.DockerClient(from_env=True)
-        containers = client.containers.list()
-        for container in containers:
+        client = docker.from_env()
+        for container in client.containers.list():
             stats["docker_info"].append({
                 "name": container.name,
                 "status": container.status,
-                "image": container.image.tags[0] if container.image.tags else "unknown"
+                "image": container.image.tags[0] if container.image.tags else "unknown",
             })
     except Exception as e:
-        stats["docker_error"] = f"Docker SDK failed: {str(e)}"
+        stats["docker_error"] = f"Docker SDK failed: {e}"
 
     return stats
-
 
 if __name__ == "__main__":
     mcp.run()

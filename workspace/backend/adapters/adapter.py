@@ -31,6 +31,8 @@ LLAMA_SERVER_TOOL_NAMES = {
     "get_info",
 }
 
+_SERVER_TOOLS_CACHE: dict[str, list[dict]] = {}
+
 class Adapter:
     @staticmethod
     def get_client_for_model(model_name: str):
@@ -39,10 +41,13 @@ class Adapter:
                 return instance
         raise ValueError(f"Model {model_name} not found in config.")
     
-    @staticmethod
-    async def fetch_llama_server_tools(base_url: str) -> list[dict]:
-        """Fetch native tools from llama-server's GET /tools endpoint."""
+    @staticmethod    
+    async def fetch_llama_server_tools(base_url: str, force_refresh: bool = False) -> list[dict]:
+        """Fetch native tools from llama-server's GET /tools endpoint (cached per base_url)."""
         root_url = base_url.rstrip("/").removesuffix("/v1")
+        if not force_refresh and root_url in _SERVER_TOOLS_CACHE:
+            return _SERVER_TOOLS_CACHE[root_url]
+
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
                 resp = await client.get(f"{root_url}/tools")
@@ -55,10 +60,12 @@ class Adapter:
                             normalized.append(t["definition"])
                         elif "function" in t:
                             normalized.append(t)
+                    if normalized:
+                        _SERVER_TOOLS_CACHE[root_url] = normalized
                     return normalized
         except Exception as e:
             print(f"Warning: could not fetch llama-server tools: {e}")
-        return []
+        return _SERVER_TOOLS_CACHE.get(root_url, [])
 
     @staticmethod
     async def execute_llama_server_tool(
@@ -104,15 +111,21 @@ class Adapter:
                 )
             return resp.text
 
-
     @staticmethod
-    async def call_llm_events(model_name: str, messages: list[dict], tools: list[dict] | None = None):
+    async def call_llm_events(
+        model_name: str,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        allow_default_tools: bool = True,
+    ):
         instance = Adapter.get_client_for_model(model_name)
         url = f"{instance.base_url}/chat/completions"
 
-        # Merge CLARIFY_TOOL + MCP tools + llama-server native tools + extra passed tools (deduplicated)
         server_tools = await Adapter.fetch_llama_server_tools(instance.base_url)
-        candidate_tools = [CLARIFY_TOOL] + mcp_manager.openai_tools + server_tools + (tools or [])
+        if allow_default_tools:
+            candidate_tools = [CLARIFY_TOOL] + mcp_manager.openai_tools + server_tools + (tools or [])
+        else:
+            candidate_tools = (tools or []) + server_tools
 
         seen_names: set[str] = set()
         active_tools: list[dict] = []
