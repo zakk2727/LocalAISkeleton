@@ -243,11 +243,12 @@ services:
       context: .
       dockerfile: frontend/Dockerfile
     container_name: aria-ui-frontend
+    working_dir: /ai-platform/frontend
     ports:
       - "3001:5173"
     volumes:
-      - ./workspace/frontend:/app
-      - /app/node_modules
+      - .:/ai-platform
+      - /ai-platform/frontend/node_modules
     environment:
       - WATCHPACK_POLLING=true
       - HOST=0.0.0.0
@@ -257,7 +258,7 @@ services:
       resources:
         limits:
           cpus: '1.0'
-          memory: 1G
+          memory: 2G
           
   # 9. Text-to-Speech Engine
   tts-engine:

@@ -302,15 +302,13 @@ namespace ARIA.HUD
                     break;
 
                 case "tool_result":
-                    //EnsureAssistantTurn();
-                    if (_activeTurnBlock == null)
+                    if (_activeTurnBlock != null)
                     {
                         _activeTurnBlock.toolsBuffer.AppendLine("<color=#A86420>[RESULT]</color> " + env.name + ": " + Truncate(env.result, 240));
                         _activeTurnBlock.toolsBodyText.text = SanitizeForTmp(_activeTurnBlock.toolsBuffer.ToString());
                     }
                     // Next reasoning_chunk or content_chunk belongs to the next agent loop pass
                     _startNewPassBlock = true;
-                    //ScrollTranscriptToBottom();
                     break;
 
                 case "status_update":
@@ -492,10 +490,10 @@ namespace ARIA.HUD
                                     "error" => "#FF4D2E",
                                     _ => "#F5D6A8"
                                 };
-                                sb.AppendLine($"<color={badgeColor}>[STEP {ev.step_num} - {ev.event_type.ToUpperInvariant()}] {ev.tool_name}");
+                                sb.AppendLine($"<color={badgeColor}>[STEP {ev.step_num} - {ev.event_type.ToUpperInvariant()}] {ev.tool_name}</color>");
                                 if (!string.IsNullOrEmpty(ev.payload))
                                 {
-                                    sb.AppendLine($"<color=#F5D6A8>{SanitizeForTmp(Truncate(ev.payload, 320))}\n");
+                                    sb.AppendLine($"<color=#F5D6A8>{SanitizeForTmp(Truncate(ev.payload, 320))}</color>\n");
                                 }
                             }
                             subAgentTraceBody.text = sb.ToString();
@@ -506,7 +504,7 @@ namespace ARIA.HUD
                         }
                     }
                 }
-                if (_activeWorkerCards.TryGetValue(taskId, out var nodeView) && nodeView == null)
+                if (_activeWorkerCards.TryGetValue(taskId, out var nodeView) && (nodeView == null || nodeView.IsTerminal))
                     break;
                 yield return new WaitForSeconds(2.0f);
             }
@@ -1040,6 +1038,7 @@ namespace ARIA.HUD
         private float _displayedProgress;
         private float _localElapsedSeconds;
         //private float _terminalTimer;
+        public bool IsTerminal => _latestState != null && _latestState.IsTerminal;
         private bool _isPinned;
         private Action<string> _onCancelRequested;
         private Action<AriaHudFeatureManager.SubAgentUpdateEvent> _onInspectRequested;
