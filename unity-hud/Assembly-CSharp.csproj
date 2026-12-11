@@ -54,6 +54,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Assets\Scripts\AriaOrbitalRings.cs" />
+    <Compile Include="Assets\Scripts\HUD\AriaAttachmentUploader.cs" />
     <Compile Include="Assets\Scripts\HUD\AriaRoomNavigator.cs" />
     <Compile Include="Assets\Scripts\AriaCoreVisualizer.cs" />
     <Compile Include="Assets\Scripts\HUD\HudCollapsiblePanel.cs" />

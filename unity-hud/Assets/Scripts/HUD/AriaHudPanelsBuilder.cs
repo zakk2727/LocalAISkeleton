@@ -63,7 +63,7 @@ namespace ARIA.HUD
         private RectTransform CreateStationCanvas(string stationName, float yawDegrees)
         {
             Transform parent = roomCenter != null ? roomCenter : null;
-            GameObject canvasGo = new GameObject(stationName, typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
+            GameObject canvasGo = new GameObject(stationName, typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster), typeof(CanvasGroup));
             if (parent != null) canvasGo.transform.SetParent(parent, false);
 
             Canvas canvas = canvasGo.GetComponent<Canvas>();
@@ -73,6 +73,12 @@ namespace ARIA.HUD
             // Enable click & scroll raycasting in 3D space
             GraphicRaycaster raycaster = canvasGo.GetComponent<GraphicRaycaster>();
             raycaster.ignoreReversedGraphics = true;
+
+            CanvasGroup cg = canvasGo.GetComponent<CanvasGroup>();
+            bool isFront = Mathf.Approximately(yawDegrees, 0f);
+            cg.alpha = isFront ? 1f : 0f;
+            cg.blocksRaycasts = isFront;
+            cg.interactable = isFront;
 
             RectTransform rt = canvasGo.GetComponent<RectTransform>();
             rt.sizeDelta = new Vector2(1920f, 1080f);

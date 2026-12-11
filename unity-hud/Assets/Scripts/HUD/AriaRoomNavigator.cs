@@ -63,13 +63,21 @@ namespace ARIA.HUD
         private void SetWallActiveByAngle(RectTransform wall, float wallYaw)
         {
             if (wall == null) return;
+
+            if (!wall.gameObject.activeSelf)
+                wall.gameObject.SetActive(true);
+
             float delta = Mathf.Abs(Mathf.DeltaAngle(_currentYaw, wallYaw));
-            bool shouldBeActive = delta < 78f;
-            if (wall.gameObject.activeSelf != shouldBeActive)
+            bool shouldBeActive = delta < 15f;
+
+            if (wall.TryGetComponent<CanvasGroup>(out var cg))
             {
-                wall.gameObject.SetActive(shouldBeActive);
+                cg.alpha = shouldBeActive ? 1f : 0f;
+                cg.blocksRaycasts = shouldBeActive;
+                cg.interactable = shouldBeActive;
             }
         }
+
 
         private void HandleKeyboardShortcuts()
         {

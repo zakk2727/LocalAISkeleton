@@ -4697,6 +4697,7 @@ GameObject:
   - component: {fileID: 1792367754}
   - component: {fileID: 1792367756}
   - component: {fileID: 1792367757}
+  - component: {fileID: 1792367758}
   m_Layer: 5
   m_Name: Canvas
   m_TagString: Untagged
@@ -4805,8 +4806,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaHudPanelsBuilder
   roomCenter: {fileID: 1208904748}
   mainCamera: {fileID: 330585545}
-  roomRadius: 24
-  canvasWorldScale: 0.04
+  roomRadius: 34.5
+  canvasWorldScale: 0.0515
 --- !u!114 &1792367755
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -4842,6 +4843,7 @@ MonoBehaviour:
   subAgentTraceHeader: {fileID: 0}
   subAgentTraceBody: {fileID: 0}
   subAgentTraceCloseBtn: {fileID: 0}
+  attachmentUploader: {fileID: 1792367758}
 --- !u!225 &1792367756
 CanvasGroup:
   m_ObjectHideFlags: 0
@@ -4870,6 +4872,23 @@ MonoBehaviour:
   roomNavigator: {fileID: 862503921}
   metricsUrl: http://localhost:8001/system/metrics
   pollIntervalSeconds: 2.5
+--- !u!114 &1792367758
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1792367749}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f61311ef999c5d24fb9d3c0a4baa0ae9, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaAttachmentUploader
+  panelsBuilder: {fileID: 1792367754}
+  promptInputRect: {fileID: 940755652}
+  promptInput: {fileID: 940755653}
+  uploadUrl: http://localhost:8001/files/upload
+  customWorkspacePath: 
 --- !u!1 &1886668517
 GameObject:
   m_ObjectHideFlags: 0

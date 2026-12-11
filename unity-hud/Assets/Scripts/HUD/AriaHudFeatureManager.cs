@@ -48,6 +48,9 @@ namespace ARIA.HUD
         public Button subAgentTraceCloseBtn;
         public Func<Transform, SubAgentNodeView> onCreateWorkerCard;
 
+        [Header("Attachments")]
+        [SerializeField] private AriaAttachmentUploader attachmentUploader;
+
         public string ActiveSessionId { get; private set; }
         public string SelectedModelName
         {
@@ -93,6 +96,9 @@ namespace ARIA.HUD
 
         private void Start()
         {
+            if (attachmentUploader == null)
+                attachmentUploader = GetComponent<AriaAttachmentUploader>();
+
             if (subAgentTraceCloseBtn != null)
             {
                 subAgentTraceCloseBtn.onClick.RemoveAllListeners();
@@ -153,11 +159,53 @@ namespace ARIA.HUD
 
         public void SubmitPrompt(string text)
         {
-            if (string.IsNullOrWhiteSpace(text)) return;
+            bool hasAttachment = attachmentUploader != null && attachmentUploader.HasPendingAttachment;
+            if (string.IsNullOrWhiteSpace(text) && !hasAttachment) return;
+
+            string promptToSend = string.IsNullOrWhiteSpace(text) ? "" : text.Trim();
+            string displayText = promptToSend;
+            string imageDataUrl = "";
+            string savedPath = "";
+            string fileName = "";
+
+            if (hasAttachment)
+            {
+                fileName = attachmentUploader.PendingFileName ?? "";
+                savedPath = attachmentUploader.PendingSavedPath ?? "";
+
+                if (attachmentUploader.PendingKind == "image")
+                {
+                    imageDataUrl = attachmentUploader.PendingImageDataUrl ?? "";
+                    if (string.IsNullOrEmpty(promptToSend))
+                        promptToSend = "Analyze this image.";
+                    displayText = $"[IMAGE: {fileName}]\n{promptToSend}";
+                }
+                else
+                {
+                    if (string.IsNullOrEmpty(promptToSend))
+                        promptToSend = $"Summarize and analyze {fileName}.";
+
+                    displayText = $"[FILE: {fileName}]\n{promptToSend}";
+
+                    if (!string.IsNullOrEmpty(attachmentUploader.PendingExtractedText))
+                    {
+                        promptToSend =
+                            $"[Attached File: {fileName} | Path: {savedPath}]\n" +
+                            $"```text\n{attachmentUploader.PendingExtractedText}\n```\n\n" +
+                            promptToSend;
+                    }
+                    else
+                    {
+                        promptToSend = $"[Attached File saved on disk at: {savedPath}]\n\n{promptToSend}";
+                    }
+                }
+
+                attachmentUploader.ClearAttachment();
+            }
 
             _startNewPassBlock = false;
 
-            AppendUserTurn(text.Trim());
+            AppendUserTurn(displayText);
             if (!_awaitingClarification)
                 StartAssistantTurn();
 
@@ -166,8 +214,11 @@ namespace ARIA.HUD
             string payload = JsonUtility.ToJson(new OutgoingPromptPayload
             {
                 session_id = ActiveSessionId,
-                prompt = text.Trim(),
-                model_name = SelectedModelName
+                prompt = promptToSend,
+                model_name = SelectedModelName,
+                image_url = imageDataUrl,
+                file_path = savedPath,
+                file_name = fileName
             });
 
             if (wsClient != null)
@@ -990,7 +1041,7 @@ namespace ARIA.HUD
             }));
         }
 
-        [Serializable] private class OutgoingPromptPayload { public string session_id; public string prompt; public string model_name; }
+        [Serializable] private class OutgoingPromptPayload { public string session_id; public string prompt; public string model_name; public string image_url; public string file_path; public string file_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
         [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string name; public string result; public string message; public int sample_rate; public string data; }

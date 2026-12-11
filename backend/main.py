@@ -24,6 +24,7 @@ import httpx
 
 from agent.orchestrator import SubAgentOrchestrator
 from metrics_router import router as metrics_router
+from upload_router import router as upload_router
 
 from pathlib import Path
 
@@ -53,7 +54,7 @@ app = FastAPI(lifespan=lifespan)
 # Allow the frontend to connect
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"],)
 app.include_router(metrics_router)
-
+app.include_router(upload_router)
 
 # Initialize the processor
 processor = ContextProcessor()
@@ -64,10 +65,6 @@ def load_aria_system_prompt() -> str:
     else:
         SYSTEM_PROMPT = "You are ARIA, an autonomous AI orchestration engine running in /ai-platform"
     return SYSTEM_PROMPT
-
-#SYSTEM_PROMPT = """You are a conversational partner living on the user's computer. 
-#You do not wait to be spoken to; you can chime in naturally.
-#If you receive a [SYSTEM_IMPULSE] trigger and have nothing interesting, relevant, or natural to say, output ONLY the exact token: <SILENCE>"""
 
 @app.get("/health")
 async def health_check():
@@ -475,11 +472,20 @@ class AgentSession:
         return compactor.default_max_ctx
     
     def _get_processor_history(self) -> List[Dict[str, str]]:
-        """Ensures every message passed to ContextProcessor has a string 'content' key."""
+        """Ensures every message passed to ContextProcessor has a clean string 'content' key."""
         normalized: List[Dict[str, str]] = []
         for msg in self.history:
             content = msg.get("content")
-            if content is None:
+            if isinstance(content, list):
+                parts = []
+                for block in content:
+                    if isinstance(block, dict):
+                        if block.get("type") == "text":
+                            parts.append(block.get("text", ""))
+                        elif block.get("type") == "image_url":
+                            parts.append("")
+                content = "\n".join(p for p in parts if p).strip()
+            elif content is None:
                 if msg.get("tool_calls"):
                     names = [
                         tc.get("function", {}).get("name", "tool")
@@ -619,11 +625,32 @@ class AgentSession:
 
         # 2. Append & persist user message BEFORE compaction
         auto_title = prompt.strip()[:60] if prompt else "New Conversation"
+        image_blocks = []
+        file_notes = []
+        if attachments:
+            for att in attachments:
+                if att.get("type") == "image_url" and att.get("image_url", {}).get("url"):
+                    image_blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": att["image_url"]["url"]},
+                    })
+                    if att.get("filename"):
+                        file_notes.append(f"[Image attached: {att['filename']} | path: {att.get('file_path', '')}]")
+                elif att.get("file_path"):
+                    file_notes.append(f"[File attached: {att.get('filename', '')} | path: {att['file_path']}]")
+
+        db_text_content = "\n".join(file_notes + ([prompt] if prompt else [])).strip()
+
+        if image_blocks:
+            llm_user_content = [{"type": "text", "text": db_text_content or "Analyze this image."}] + image_blocks
+        else:
+            llm_user_content = db_text_content or prompt
+
         async with self.history_lock:
-            self.history.append({"role": "user", "content": prompt})
+            self.history.append({"role": "user", "content": llm_user_content})
         await self.record_turn(
             role="user",
-            content=prompt,
+            content=db_text_content or prompt,
             attachments=attachments,
             conversation_name=auto_title,
         )
@@ -1013,6 +1040,28 @@ async def websocket_endpoint(
             # 3. Normal user messages: coalesce rapid follow-ups arriving within 250ms
             await asyncio.sleep(0.25)
             merged_prompts = [msg.get("prompt", "")]
+            collected_attachments = list(msg.get("attachments") or [])
+
+            def _append_unity_attachment(frame: dict):
+                img_url = (frame.get("image_url") or "").strip()
+                f_path = (frame.get("file_path") or "").strip()
+                f_name = (frame.get("file_name") or "").strip()
+                if img_url:
+                    collected_attachments.append({
+                        "type": "image_url",
+                        "image_url": {"url": img_url},
+                        "filename": f_name,
+                        "file_path": f_path,
+                    })
+                elif f_path:
+                    collected_attachments.append({
+                        "type": "file",
+                        "filename": f_name,
+                        "file_path": f_path,
+                    })
+
+            _append_unity_attachment(msg)
+
             while not session.inbox.empty():
                 peek = session.inbox.get_nowait()
                 if peek.get("type") in ("system_impulse", "background_result"):
@@ -1021,9 +1070,12 @@ async def websocket_endpoint(
                     break
                 if peek.get("prompt"):
                     merged_prompts.append(peek["prompt"])
+                if peek.get("attachments"):
+                    collected_attachments.extend(peek["attachments"])
+                _append_unity_attachment(peek)
 
             combined_prompt = "\n".join(p for p in merged_prompts if p).strip()
-            if not combined_prompt and not msg.get("attachments"):
+            if not combined_prompt and not collected_attachments:
                 continue
 
             session.state = SessionState.STREAMING
@@ -1031,7 +1083,7 @@ async def websocket_endpoint(
                 session.run_turn(
                     combined_prompt,
                     model_name,
-                    attachments=msg.get("attachments"),
+                    attachments=collected_attachments or None,
                     max_ctx=msg.get("max_ctx"),
                 )
             )

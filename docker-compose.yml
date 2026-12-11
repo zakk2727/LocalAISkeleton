@@ -114,7 +114,7 @@ services:
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - .:/ai-platform
-      - /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
+      #- /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
       - /var/run/docker.sock:/var/run/docker.sock
     deploy:
       resources:
@@ -217,7 +217,7 @@ services:
       - "8001:8001"
     volumes:
       - .:/ai-platform
-      - /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
+      #- /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - HOST=0.0.0.0
