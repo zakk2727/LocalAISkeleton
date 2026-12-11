@@ -276,7 +276,7 @@ namespace ARIA.HUD
             dotGo.transform.SetParent(headerRow.transform, false);
             var dotLe = dotGo.GetComponent<LayoutElement>();
             dotLe.preferredWidth = 8f;
-            dotLe.preferredHeight = 8f;
+            dotLe.preferredHeight = 4f;
             var titleGo = new GameObject("RoleTitle", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
             titleGo.transform.SetParent(headerRow.transform, false);
             titleGo.GetComponent<LayoutElement>().flexibleWidth = 1f;

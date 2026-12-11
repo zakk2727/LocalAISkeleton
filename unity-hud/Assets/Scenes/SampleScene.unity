@@ -4870,8 +4870,11 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaStackDashboardController
   panelsBuilder: {fileID: 1792367754}
   roomNavigator: {fileID: 862503921}
+  featureManager: {fileID: 1792367755}
   metricsUrl: http://localhost:8001/system/metrics
   pollIntervalSeconds: 2.5
+  minPanelHeight: 320
+  maxPanelHeight: 820
 --- !u!114 &1792367758
 MonoBehaviour:
   m_ObjectHideFlags: 0

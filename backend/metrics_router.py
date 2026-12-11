@@ -36,7 +36,6 @@ async def _probe_http(client: httpx.AsyncClient, name: str, url: str) -> Dict[st
             "latency_ms": -1.0,
         }
 
-
 async def _fetch_llama_stats(client: httpx.AsyncClient) -> Dict[str, Any]:
     data: Dict[str, Any] = {
         "online": False,
@@ -46,6 +45,7 @@ async def _fetch_llama_stats(client: httpx.AsyncClient) -> Dict[str, Any]:
         "slots_total": 0,
         "kv_tokens": 0,
         "kv_max": 0,
+        "slots": [],
     }
     try:
         models_resp = await client.get(f"{LLAMA_URL}/v1/models", timeout=1.5)
@@ -60,24 +60,42 @@ async def _fetch_llama_stats(client: httpx.AsyncClient) -> Dict[str, Any]:
         return data
 
     try:
-        slots_resp = await client.get(f"{LLAMA_URL}/slots", timeout=1.5)
+        slots_resp = await client.get(f"{LLAMA_URL}/slots?model={data["model"]}", timeout=1.5)
         if slots_resp.status_code == 200:
             slots = slots_resp.json()
             if isinstance(slots, list):
                 data["slots_total"] = len(slots)
-                active = sum(1 for s in slots if s.get("is_processing") or s.get("state", 0) != 0)
+                active = 0
+                total_kv = 0
+                slot_list: List[Dict[str, Any]] = []
+
+                for idx, s in enumerate(slots):
+                    is_busy = bool(s.get("is_processing") or s.get("state", 0) != 0)
+                    if is_busy:
+                        active += 1
+                    n_ctx = int(s.get("n_ctx", 0) or 0)
+                    cache_list = s.get("cache_tokens")
+                    kv_tok = len(cache_list) if isinstance(cache_list, list) else int(s.get("n_past", 0) or 0)
+                    total_kv += kv_tok
+
+                    slot_list.append({
+                        "id": int(s.get("id", idx)),
+                        "busy": is_busy,
+                        "status": "GENERATING" if is_busy else "IDLE",
+                        "kv_tokens": kv_tok,
+                        "n_ctx": n_ctx,
+                    })
+
                 data["slots_active"] = active
                 data["state"] = "GENERATING" if active > 0 else "READY"
+                data["slots"] = slot_list
                 if slots:
-                    data["kv_max"] = slots[0].get("n_ctx", 0)
-                    data["kv_tokens"] = sum(
-                        len(s.get("cache_tokens", [])) for s in slots if isinstance(s.get("cache_tokens"), list)
-                    )
+                    data["kv_max"] = sum(int(s.get("n_ctx", 0) or 0) for s in slots)
+                    data["kv_tokens"] = total_kv
     except Exception:
         pass
 
     return data
-
 
 async def _fetch_qdrant_stats(client: httpx.AsyncClient) -> Dict[str, Any]:
     info: Dict[str, Any] = {"online": False, "collections": 0, "total_points": 0, "details": []}

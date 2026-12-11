@@ -13,18 +13,48 @@ namespace ARIA.HUD
         [Header("References")]
         [SerializeField] private AriaHudPanelsBuilder panelsBuilder;
         [SerializeField] private AriaRoomNavigator roomNavigator;
+        [SerializeField] private AriaHudFeatureManager featureManager;
 
         [Header("Backend Endpoint")]
         [SerializeField] private string metricsUrl = "http://localhost:8001/system/metrics";
         [SerializeField] private float pollIntervalSeconds = 2.5f;
 
+        [Header("Dynamic Panel Sizing")]
+        [SerializeField] private float minPanelHeight = 320f;
+        [SerializeField] private float maxPanelHeight = 820f;
+
+        private static readonly Color32 CardBg = new Color32(18, 12, 6, 225);
+        private static readonly Color32 SubHeaderBg = new Color32(30, 20, 10, 240);
+        private static readonly Color32 SlotCardBg = new Color32(12, 8, 4, 235);
         private static readonly Color32 GoldPrimary = new Color32(232, 155, 60, 255);
+        private static readonly Color32 GoldBorder = new Color32(168, 100, 32, 170);
         private static readonly Color32 TextWarm = new Color32(245, 214, 168, 255);
+
+        private CanvasGroup _stationLockoutGroup;
+        private HudCollapsiblePanel _unifiedPanel;
+        private RectTransform _unifiedRect;
+        private RectTransform _scrollContent;
 
         private TextMeshProUGUI _inferenceBodyText;
         private Slider _kvCacheSlider;
+        private RectTransform _slotsContainer;
         private TextMeshProUGUI _memoryBodyText;
         private TextMeshProUGUI _meshMatrixText;
+        private bool _backendReachable;
+
+
+        private readonly Dictionary<int, SlotCardView> _slotCards = new Dictionary<int, SlotCardView>();
+
+        private class SlotCardView
+        {
+            public GameObject root;
+            public Image statusDot;
+            public TextMeshProUGUI titleText;
+            public TextMeshProUGUI stateText;
+            public TextMeshProUGUI kvText;
+            public Slider kvSlider;
+            public Image kvFill;
+        }
 
         [Serializable]
         private class MetricsResponse
@@ -32,6 +62,16 @@ namespace ARIA.HUD
             public InferenceInfo inference;
             public VectorStoreInfo vector_store;
             public List<ServiceProbe> services;
+        }
+
+        [Serializable]
+        private class SlotInfo
+        {
+            public int id;
+            public bool busy;
+            public string status;
+            public int kv_tokens;
+            public int n_ctx;
         }
 
         [Serializable]
@@ -44,6 +84,7 @@ namespace ARIA.HUD
             public int slots_total;
             public int kv_tokens;
             public int kv_max;
+            public List<SlotInfo> slots;
         }
 
         [Serializable]
@@ -67,66 +108,197 @@ namespace ARIA.HUD
         private void Start()
         {
             if (panelsBuilder == null) panelsBuilder = GetComponent<AriaHudPanelsBuilder>();
+            if (featureManager == null) featureManager = GetComponent<AriaHudFeatureManager>();
             if (panelsBuilder == null || panelsBuilder.RightDashboardsRoot == null) return;
 
-            // Remove the temporary placeholder header if present
             Transform oldPlaceholder = panelsBuilder.RightDashboardsRoot.Find("PlaceholderDrawer");
             if (oldPlaceholder != null) Destroy(oldPlaceholder.gameObject);
 
             BuildRightDashboards(panelsBuilder.RightDashboardsRoot);
+            ApplyConnectionLockout(false);
             StartCoroutine(PollMetricsLoop());
+        }
+
+        private void Update()
+        {
+            bool mainHudConnected = featureManager != null &&
+                                    featureManager.interactiveHudGroup != null &&
+                                    featureManager.interactiveHudGroup.interactable;
+
+            ApplyConnectionLockout(mainHudConnected && _backendReachable);
+        }
+
+        private void ApplyConnectionLockout(bool isConnected)
+        {
+            if (_stationLockoutGroup == null) return;
+            _stationLockoutGroup.interactable = isConnected;
+            _stationLockoutGroup.blocksRaycasts = isConnected;
+            _stationLockoutGroup.alpha = isConnected ? 1f : 0.45f;
         }
 
         private void BuildRightDashboards(RectTransform parent)
         {
-            // 1. Top-Left: Inference & GPU Engine
-            panelsBuilder.CreateDrawerOnParent(parent, "InferenceTelemetryDrawer", "INFERENCE // LLAMA-CPP",
-                new Vector2(0f, 1f), new Vector2(36f, -92f), new Vector2(460f, 300f), out RectTransform infBody);
+            var lockoutGo = new GameObject("RightStationInteractiveGroup", typeof(RectTransform), typeof(CanvasGroup));
+            lockoutGo.transform.SetParent(parent, false);
+            var lockRt = lockoutGo.GetComponent<RectTransform>();
+            lockRt.anchorMin = Vector2.zero;
+            lockRt.anchorMax = Vector2.one;
+            lockRt.offsetMin = Vector2.zero;
+            lockRt.offsetMax = Vector2.zero;
+            _stationLockoutGroup = lockoutGo.GetComponent<CanvasGroup>();
 
-            _inferenceBodyText = CreateBodyText(infBody, new Vector2(12f, 52f), new Vector2(-12f, -10f),
-                "MODEL: POLLING...\nSTATE: CONNECTING\nSLOTS: 0 / 0\nKV CACHE: 0 / 0 TOKENS");
+            // Unified Outer Collapsible Container
+            _unifiedPanel = panelsBuilder.CreateDrawerOnParent(
+                lockoutGo.transform,
+                "UnifiedStackTelemetryDrawer",
+                "STACK // SYSTEM TELEMETRY",
+                new Vector2(0f, 1f),
+                new Vector2(36f, -92f),
+                new Vector2(490f, 520f),
+                out RectTransform unifiedBody
+            );
+            _unifiedRect = _unifiedPanel.GetComponent<RectTransform>();
+            if (featureManager != null)
+                featureManager.allPanels.Add(_unifiedPanel);
 
-            _kvCacheSlider = CreateProgressBar(infBody, new Vector2(12f, 16f), new Vector2(-12f, 34f));
+            panelsBuilder.CreateScrollArea(unifiedBody, new Vector2(10f, 10f), new Vector2(-10f, -8f), out _scrollContent);
+            var vlg = _scrollContent.GetComponent<VerticalLayoutGroup>();
+            vlg.padding = new RectOffset(4, 4, 4, 8);
+            vlg.spacing = 8f;
 
-            // 2. Bottom-Left: Qdrant & Vector Memory
-            panelsBuilder.CreateDrawerOnParent(parent, "MemoryTelemetryDrawer", "MEMORY // QDRANT VECTORS",
-                new Vector2(0f, 0f), new Vector2(36f, 96f), new Vector2(460f, 340f), out RectTransform memBody);
+            // --- Sub-Card 1: Inference & Per-Slot Workers ---
+            RectTransform infCardBody = CreateCollapsibleSubCard(_scrollContent, "INFERENCE // LLAMA-CPP", true);
+            _inferenceBodyText = CreateFlowText(infCardBody,
+                "MODEL: AWAITING CONNECTION...\nSTATE: OFFLINE\nACTIVE SLOTS: 0 / 0\nTOTAL KV CACHE: 0 / 0 TOKENS");
+            _kvCacheSlider = CreateFlowProgressBar(infCardBody, 10f);
 
-            _memoryBodyText = CreateBodyText(memBody, new Vector2(12f, 12f), new Vector2(-12f, -10f),
-                "QDRANT STATUS: POLLING...\nCOLLECTIONS: 0\nTOTAL VECTORS: 0");
+            var slotsGo = new GameObject("SlotsWorkerContainer", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            slotsGo.transform.SetParent(infCardBody, false);
+            _slotsContainer = slotsGo.GetComponent<RectTransform>();
+            var slotsVlg = slotsGo.GetComponent<VerticalLayoutGroup>();
+            slotsVlg.spacing = 6f;
+            slotsVlg.childControlWidth = true;
+            slotsVlg.childControlHeight = true;
+            slotsVlg.childForceExpandWidth = true;
+            slotsVlg.childForceExpandHeight = false;
 
-            // 3. Top-Right: Docker Mesh Container Matrix
-            panelsBuilder.CreateDrawerOnParent(parent, "MeshMatrixDrawer", "MESH // SERVICE HEALTH",
-                new Vector2(1f, 1f), new Vector2(-36f, -92f), new Vector2(480f, 360f), out RectTransform meshBody);
+            // --- Sub-Card 2: Memory & Vector Stores ---
+            RectTransform memCardBody = CreateCollapsibleSubCard(_scrollContent, "MEMORY // QDRANT VECTORS", true);
+            _memoryBodyText = CreateFlowText(memCardBody,
+                "QDRANT: AWAITING CONNECTION...\nCOLLECTIONS: 0\nTOTAL VECTORS: 0");
 
-            _meshMatrixText = CreateBodyText(meshBody, new Vector2(12f, 12f), new Vector2(-12f, -10f),
+            // --- Sub-Card 3: Mesh Service Health ---
+            RectTransform meshCardBody = CreateCollapsibleSubCard(_scrollContent, "MESH // SERVICE HEALTH", true);
+            _meshMatrixText = CreateFlowText(meshCardBody,
                 "PROBING AI-PLATFORM-MESH CONTAINERS...");
 
-            // 4. Bottom-Right: Quick Sector Navigation
-            panelsBuilder.CreateDrawerOnParent(parent, "SectorNavDrawer", "ROOM // SECTOR JUMP",
-                new Vector2(1f, 0f), new Vector2(-36f, 96f), new Vector2(480f, 220f), out RectTransform navBody);
+            // Quick Sector Navigation in Bottom-Right
+            HudCollapsiblePanel navPanel = panelsBuilder.CreateDrawerOnParent(
+                lockoutGo.transform,
+                "SectorNavDrawer",
+                "ROOM // SECTOR JUMP",
+                new Vector2(1f, 0f),
+                new Vector2(-36f, 96f),
+                new Vector2(440f, 210f),
+                out RectTransform navBody
+            );
+            if (featureManager != null)
+                featureManager.allPanels.Add(navPanel);
 
             var btnCore = panelsBuilder.CreateButton(navBody, "JumpCoreBtn", "[01] CORE INTERFACE (0°)",
-                new Vector2(0.5f, 1f), new Vector2(0f, -14f), new Vector2(440f, 36f));
+                new Vector2(0.5f, 1f), new Vector2(0f, -14f), new Vector2(400f, 34f));
             btnCore.GetComponent<RectTransform>().pivot = new Vector2(0.5f, 1f);
             btnCore.onClick.AddListener(() => { if (roomNavigator != null) roomNavigator.GoToStation(AriaRoomNavigator.RoomStation.FrontCore); });
 
             var btnAdmin = panelsBuilder.CreateButton(navBody, "JumpAdminBtn", "[04] ADMIN CONSOLE (-90°)",
-                new Vector2(0.5f, 1f), new Vector2(0f, -60f), new Vector2(440f, 36f));
+                new Vector2(0.5f, 1f), new Vector2(0f, -56f), new Vector2(400f, 34f));
             btnAdmin.GetComponent<RectTransform>().pivot = new Vector2(0.5f, 1f);
             btnAdmin.onClick.AddListener(() => { if (roomNavigator != null) roomNavigator.GoToStation(AriaRoomNavigator.RoomStation.LeftAdmin); });
 
             var btnRear = panelsBuilder.CreateButton(navBody, "JumpRearBtn", "[03] AUXILIARY BAY (180°)",
-                new Vector2(0.5f, 1f), new Vector2(0f, -106f), new Vector2(440f, 36f));
+                new Vector2(0.5f, 1f), new Vector2(0f, -98f), new Vector2(400f, 34f));
             btnRear.GetComponent<RectTransform>().pivot = new Vector2(0.5f, 1f);
             btnRear.onClick.AddListener(() => { if (roomNavigator != null) roomNavigator.GoToStation(AriaRoomNavigator.RoomStation.RearReserve); });
+
+            ResizeUnifiedPanel();
+        }
+
+        private RectTransform CreateCollapsibleSubCard(Transform parent, string title, bool startExpanded)
+        {
+            var cardGo = new GameObject($"SubCard_{title}", typeof(RectTransform), typeof(Image), typeof(Outline), typeof(VerticalLayoutGroup));
+            cardGo.transform.SetParent(parent, false);
+            cardGo.GetComponent<Image>().color = CardBg;
+            var ol = cardGo.GetComponent<Outline>();
+            ol.effectColor = GoldBorder;
+            ol.effectDistance = new Vector2(1f, -1f);
+
+            var vlg = cardGo.GetComponent<VerticalLayoutGroup>();
+            vlg.padding = new RectOffset(0, 0, 0, 0);
+            vlg.spacing = 0f;
+            vlg.childControlWidth = true;
+            vlg.childControlHeight = true;
+            vlg.childForceExpandWidth = true;
+            vlg.childForceExpandHeight = false;
+
+            // Header Bar
+            var headerGo = new GameObject("SubHeader", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
+            headerGo.transform.SetParent(cardGo.transform, false);
+            headerGo.GetComponent<Image>().color = SubHeaderBg;
+            headerGo.GetComponent<LayoutElement>().minHeight = 26f;
+
+            var hlg = headerGo.GetComponent<HorizontalLayoutGroup>();
+            hlg.padding = new RectOffset(10, 6, 2, 2);
+            hlg.spacing = 6f;
+            hlg.childAlignment = TextAnchor.MiddleLeft;
+            hlg.childControlWidth = true;
+            hlg.childControlHeight = true;
+            hlg.childForceExpandWidth = false;
+
+            var titleGo = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
+            titleGo.transform.SetParent(headerGo.transform, false);
+            titleGo.GetComponent<LayoutElement>().flexibleWidth = 1f;
+            var titleTmp = titleGo.GetComponent<TextMeshProUGUI>();
+            titleTmp.fontSize = 11.5f;
+            titleTmp.fontStyle = FontStyles.Bold;
+            titleTmp.color = GoldPrimary;
+            titleTmp.text = title;
+
+            Button toggleBtn = panelsBuilder.CreateButton(headerGo.transform, "ToggleBtn", startExpanded ? "[-]" : "[+]",
+                Vector2.zero, Vector2.zero, new Vector2(28f, 20f));
+            var btnLe = toggleBtn.gameObject.AddComponent<LayoutElement>();
+            btnLe.preferredWidth = 28f;
+            btnLe.preferredHeight = 20f;
+            TextMeshProUGUI toggleLabel = toggleBtn.GetComponentInChildren<TextMeshProUGUI>();
+
+            // Collapsible Body
+            var bodyGo = new GameObject("SubBody", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            bodyGo.transform.SetParent(cardGo.transform, false);
+            var bodyVlg = bodyGo.GetComponent<VerticalLayoutGroup>();
+            bodyVlg.padding = new RectOffset(10, 10, 8, 8);
+            bodyVlg.spacing = 6f;
+            bodyVlg.childControlWidth = true;
+            bodyVlg.childControlHeight = true;
+            bodyVlg.childForceExpandWidth = true;
+            bodyVlg.childForceExpandHeight = false;
+
+            bodyGo.SetActive(startExpanded);
+
+            bool expanded = startExpanded;
+            toggleBtn.onClick.AddListener(() =>
+            {
+                expanded = !expanded;
+                bodyGo.SetActive(expanded);
+                if (toggleLabel != null) toggleLabel.text = expanded ? "[-]" : "[+]";
+                ResizeUnifiedPanel();
+            });
+
+            return bodyGo.GetComponent<RectTransform>();
         }
 
         private IEnumerator PollMetricsLoop()
         {
             while (true)
             {
-                // Only poll actively when the user is looking at or turning toward the Right Dashboard
                 bool isVisible = panelsBuilder != null &&
                                  panelsBuilder.RightDashboardsRoot != null &&
                                  panelsBuilder.RightDashboardsRoot.gameObject.activeInHierarchy;
@@ -143,15 +315,18 @@ namespace ARIA.HUD
                             try
                             {
                                 MetricsResponse data = JsonUtility.FromJson<MetricsResponse>(req.downloadHandler.text);
+                                _backendReachable = true;
                                 ApplyMetricsToUI(data);
                             }
                             catch (Exception ex)
                             {
+                                _backendReachable = false;
                                 Debug.LogWarning($"[ARIA Metrics] Parse error: {ex.Message}");
                             }
                         }
                         else
                         {
+                            _backendReachable = false;
                             if (_meshMatrixText != null)
                                 _meshMatrixText.text = $"<color=#FF6B4A>BACKEND UNREACHABLE</color>\n{metricsUrl}\n{req.error}";
                         }
@@ -175,24 +350,24 @@ namespace ARIA.HUD
 
                 _inferenceBodyText.text =
                     $"<b>MODEL:</b> {data.inference.model}\n" +
-                    $"<b>STATE:</b> <color={stateColor}>{data.inference.state}</color>\n" +
-                    $"<b>ACTIVE SLOTS:</b> {data.inference.slots_active} / {data.inference.slots_total}\n" +
-                    $"<b>KV CACHE:</b> {data.inference.kv_tokens:N0} / {data.inference.kv_max:N0} tok ({kvRatio * 100f:F1}%)";
+                    $"<b>STATE:</b> <color={stateColor}>{data.inference.state}</color>  |  <b>SLOTS:</b> {data.inference.slots_active} / {data.inference.slots_total}\n" +
+                    $"<b>TOTAL KV:</b> {data.inference.kv_tokens:N0} / {data.inference.kv_max:N0} tok ({kvRatio * 100f:F1}%)";
 
                 if (_kvCacheSlider != null) _kvCacheSlider.value = kvRatio;
+
+                UpdateSlotWorkerCards(data.inference.slots);
             }
 
             if (data.vector_store != null && _memoryBodyText != null)
             {
                 string qColor = data.vector_store.online ? "#7CFF8A" : "#FF6B4A";
                 string breakdown = (data.vector_store.details != null && data.vector_store.details.Count > 0)
-                    ? "\n\n<b>COLLECTIONS:</b>\n• " + string.Join("\n• ", data.vector_store.details)
-                    : "\n\n<i>No active collections reported.</i>";
+                    ? "\n<b>COLLECTIONS:</b>\n- " + string.Join("\n- ", data.vector_store.details)
+                    : "\n<i>No active collections reported.</i>";
 
                 _memoryBodyText.text =
                     $"<b>QDRANT:</b> <color={qColor}>{(data.vector_store.online ? "ONLINE" : "OFFLINE")}</color>\n" +
-                    $"<b>COLLECTIONS:</b> {data.vector_store.collections}\n" +
-                    $"<b>TOTAL VECTORS:</b> {data.vector_store.total_points:N0}" +
+                    $"<b>COUNT:</b> {data.vector_store.collections}  |  <b>TOTAL VECTORS:</b> {data.vector_store.total_points:N0}" +
                     breakdown;
             }
 
@@ -204,24 +379,162 @@ namespace ARIA.HUD
                     string badge = svc.online
                         ? $"<color=#7CFF8A>[ONLINE]</color> ({svc.latency_ms:F0} ms)"
                         : "<color=#FF6B4A>[OFFLINE]</color>";
-                    lines.Add($"<b>{svc.name}</b>\n   {badge}");
+                    lines.Add($"<b>{svc.name}</b>  {badge}");
                 }
                 _meshMatrixText.text = string.Join("\n", lines);
             }
+
+            ResizeUnifiedPanel();
         }
 
-        private TextMeshProUGUI CreateBodyText(Transform parent, Vector2 offsetMin, Vector2 offsetMax, string initialText)
+        private void UpdateSlotWorkerCards(List<SlotInfo> slots)
         {
-            var go = new GameObject("DashboardText", typeof(RectTransform), typeof(TextMeshProUGUI));
+            if (_slotsContainer == null) return;
+
+            if (slots == null || slots.Count == 0)
+            {
+                foreach (var kvp in _slotCards)
+                    if (kvp.Value.root != null) Destroy(kvp.Value.root);
+                _slotCards.Clear();
+                return;
+            }
+
+            HashSet<int> activeIds = new HashSet<int>();
+            foreach (var slot in slots)
+            {
+                activeIds.Add(slot.id);
+                if (!_slotCards.TryGetValue(slot.id, out SlotCardView card) || card.root == null)
+                {
+                    card = CreateSlotWorkerCard(_slotsContainer, slot.id);
+                    _slotCards[slot.id] = card;
+                }
+
+                float ratio = slot.n_ctx > 0 ? Mathf.Clamp01((float)slot.kv_tokens / slot.n_ctx) : 0f;
+                Color32 accent = slot.busy
+                    ? new Color32(52, 211, 153, 255)   // Emerald when actively generating
+                    : new Color32(168, 130, 82, 255);  // Muted amber when idle
+
+                card.statusDot.color = accent;
+                card.kvFill.color = accent;
+                card.titleText.text = $"SLOT #{slot.id:00}";
+                card.stateText.text = slot.busy ? "<color=#34D399>GENERATING</color>" : "<color=#9E7B4F>IDLE</color>";
+                card.kvText.text = $"KV: {slot.kv_tokens:N0} / {slot.n_ctx:N0} ({ratio * 100f:F0}%)";
+                card.kvSlider.value = ratio;
+            }
+
+            // Remove stale slot cards if slot count shrinks
+            List<int> toRemove = new List<int>();
+            foreach (var kvp in _slotCards)
+            {
+                if (!activeIds.Contains(kvp.Key))
+                {
+                    if (kvp.Value.root != null) Destroy(kvp.Value.root);
+                    toRemove.Add(kvp.Key);
+                }
+            }
+            foreach (int id in toRemove) _slotCards.Remove(id);
+        }
+
+        private SlotCardView CreateSlotWorkerCard(Transform parent, int slotId)
+        {
+            var cardGo = new GameObject($"SlotWorker_{slotId}", typeof(RectTransform), typeof(Image), typeof(Outline), typeof(VerticalLayoutGroup));
+            cardGo.transform.SetParent(parent, false);
+            cardGo.GetComponent<Image>().color = SlotCardBg;
+            var ol = cardGo.GetComponent<Outline>();
+            ol.effectColor = new Color32(120, 72, 24, 150);
+            ol.effectDistance = new Vector2(1f, -1f);
+
+            var vlg = cardGo.GetComponent<VerticalLayoutGroup>();
+            vlg.padding = new RectOffset(8, 8, 5, 5);
+            vlg.spacing = 4f;
+            vlg.childControlWidth = true;
+            vlg.childControlHeight = true;
+            vlg.childForceExpandWidth = true;
+            vlg.childForceExpandHeight = false;
+
+            // Top Row: Status Dot + Slot # + State + KV readout
+            var rowGo = new GameObject("TopRow", typeof(RectTransform), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
+            rowGo.transform.SetParent(cardGo.transform, false);
+            rowGo.GetComponent<LayoutElement>().minHeight = 18f;
+
+            var hlg = rowGo.GetComponent<HorizontalLayoutGroup>();
+            hlg.spacing = 6f;
+            hlg.childAlignment = TextAnchor.MiddleLeft;
+            hlg.childControlWidth = true;
+            hlg.childControlHeight = true;
+            hlg.childForceExpandWidth = false;
+
+            var dotGo = new GameObject("Dot", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            dotGo.transform.SetParent(rowGo.transform, false);
+            var dotLe = dotGo.GetComponent<LayoutElement>();
+            dotLe.preferredWidth = 8f;
+            dotLe.preferredHeight = 8f;
+
+            var titleGo = new GameObject("SlotTitle", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
+            titleGo.transform.SetParent(rowGo.transform, false);
+            titleGo.GetComponent<LayoutElement>().preferredWidth = 76f;
+            var titleTmp = titleGo.GetComponent<TextMeshProUGUI>();
+            titleTmp.fontSize = 11f;
+            titleTmp.fontStyle = FontStyles.Bold;
+            titleTmp.color = GoldPrimary;
+
+            var stateGo = new GameObject("SlotState", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
+            stateGo.transform.SetParent(rowGo.transform, false);
+            stateGo.GetComponent<LayoutElement>().flexibleWidth = 1f;
+            var stateTmp = stateGo.GetComponent<TextMeshProUGUI>();
+            stateTmp.fontSize = 10.5f;
+            stateTmp.fontStyle = FontStyles.Bold;
+            stateTmp.richText = true;
+
+            var kvGo = new GameObject("SlotKv", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
+            kvGo.transform.SetParent(rowGo.transform, false);
+            kvGo.GetComponent<LayoutElement>().preferredWidth = 165f;
+            var kvTmp = kvGo.GetComponent<TextMeshProUGUI>();
+            kvTmp.fontSize = 10.5f;
+            kvTmp.alignment = TextAlignmentOptions.MidlineRight;
+            kvTmp.color = TextWarm;
+
+            Slider slider = CreateFlowProgressBar(cardGo.transform, 5f);
+            Image fillImg = slider.fillRect.GetComponent<Image>();
+
+            return new SlotCardView
+            {
+                root = cardGo,
+                statusDot = dotGo.GetComponent<Image>(),
+                titleText = titleTmp,
+                stateText = stateTmp,
+                kvText = kvTmp,
+                kvSlider = slider,
+                kvFill = fillImg
+            };
+        }
+
+        private void ResizeUnifiedPanel()
+        {
+            if (_unifiedPanel == null || _unifiedRect == null || _scrollContent == null) return;
+
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_scrollContent);
+
+            float desiredHeight = Mathf.Clamp(_scrollContent.rect.height + 54f, minPanelHeight, maxPanelHeight);
+            float width = _unifiedPanel.expandedSize.x;
+
+            _unifiedPanel.expandedSize = new Vector2(width, desiredHeight);
+
+            if (_unifiedRect.sizeDelta.y > 40f)
+            {
+                _unifiedRect.sizeDelta = new Vector2(width, desiredHeight);
+            }
+        }
+
+        private TextMeshProUGUI CreateFlowText(Transform parent, string initialText)
+        {
+            var go = new GameObject("SectionBodyText", typeof(RectTransform), typeof(TextMeshProUGUI));
             go.transform.SetParent(parent, false);
-            var rt = go.GetComponent<RectTransform>();
-            rt.anchorMin = Vector2.zero;
-            rt.anchorMax = Vector2.one;
-            rt.offsetMin = offsetMin;
-            rt.offsetMax = offsetMax;
 
             var tmp = go.GetComponent<TextMeshProUGUI>();
-            tmp.fontSize = 13f;
+            tmp.fontSize = 12f;
+            tmp.lineSpacing = 3f;
             tmp.color = TextWarm;
             tmp.richText = true;
             tmp.textWrappingMode = TextWrappingModes.Normal;
@@ -229,24 +542,22 @@ namespace ARIA.HUD
             return tmp;
         }
 
-        private Slider CreateProgressBar(Transform parent, Vector2 offsetMin, Vector2 offsetMax)
+        private Slider CreateFlowProgressBar(Transform parent, float height)
         {
-            var bgGo = new GameObject("KvBarBg", typeof(RectTransform), typeof(Image), typeof(Slider));
+            var bgGo = new GameObject("KvBarBg", typeof(RectTransform), typeof(Image), typeof(Slider), typeof(LayoutElement));
             bgGo.transform.SetParent(parent, false);
-            var bgRt = bgGo.GetComponent<RectTransform>();
-            bgRt.anchorMin = new Vector2(0f, 0f);
-            bgRt.anchorMax = new Vector2(1f, 0f);
-            bgRt.offsetMin = offsetMin;
-            bgRt.offsetMax = offsetMax;
             bgGo.GetComponent<Image>().color = new Color32(10, 7, 4, 255);
+            var le = bgGo.GetComponent<LayoutElement>();
+            le.minHeight = height;
+            le.preferredHeight = height;
 
             var fillArea = new GameObject("FillArea", typeof(RectTransform));
             fillArea.transform.SetParent(bgGo.transform, false);
             var faRt = fillArea.GetComponent<RectTransform>();
             faRt.anchorMin = Vector2.zero;
             faRt.anchorMax = Vector2.one;
-            faRt.offsetMin = new Vector2(2f, 2f);
-            faRt.offsetMax = new Vector2(-2f, -2f);
+            faRt.offsetMin = new Vector2(1f, 1f);
+            faRt.offsetMax = new Vector2(-1f, -1f);
 
             var fillGo = new GameObject("Fill", typeof(RectTransform), typeof(Image));
             fillGo.transform.SetParent(fillArea.transform, false);
