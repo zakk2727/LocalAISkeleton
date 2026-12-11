@@ -40,3 +40,9 @@ redis_data_persistent/
 .DS_Store
 Thumbs.db
 structure.txt
+
+unity-hub/Library
+unity-hub/Logs
+unity-hub/Temp
+unity-hub/UserSettings
+unity-hub/.vs
