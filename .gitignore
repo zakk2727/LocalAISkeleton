@@ -1,5 +1,6 @@
 # Secrets & Environment
 .env
+Dockerfile.kalisandbox
 *.pem
 *.key
 

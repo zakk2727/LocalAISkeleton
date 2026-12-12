@@ -114,7 +114,6 @@ services:
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - .:/ai-platform
-      #- /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
       - /var/run/docker.sock:/var/run/docker.sock
     deploy:
       resources:
@@ -217,7 +216,6 @@ services:
       - "8001:8001"
     volumes:
       - .:/ai-platform
-      #- /mnt/d/PROJECTS/ARIA/ARIA-HUD:/ai-platform/unity-hud
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - HOST=0.0.0.0
@@ -288,3 +286,35 @@ services:
         limits:
           cpus: '0.5'
           memory: 512M
+
+  # 11. DEDICATED KALI LINUX EXECUTION SANDBOX 
+  kali-sandbox:
+    <<: *common-base
+    build:
+      context: .
+      dockerfile: Dockerfile.kalisandbox
+    container_name: kali-sandbox
+    stdin_open: true
+    tty: true
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+    working_dir: /ai-platform
+    environment:
+      - PORT=8003
+      - HOST=0.0.0.0
+    expose:
+      - "8003"
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes:
+      - .:/ai-platform
+      - /var/run/docker.sock:/var/run/docker.sock
+    deploy:
+      resources:
+        limits:
+          cpus: '6.0'
+          memory: 10G
