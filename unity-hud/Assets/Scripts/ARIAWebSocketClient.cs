@@ -93,6 +93,15 @@ public class AriaWebSocketClient : MonoBehaviour
         }
     }
 
+    public async void SendEndReasoningToAria()
+    {
+        if (_ws != null && _ws.State == NativeWebSocket.WebSocketState.Open)
+        {
+            await _ws.SendText("{\"type\":\"end_reasoning\"}");
+        }
+    }
+
+
     private string EscapeJson(string s)
     {
         return s.Replace("\\", "\\\\")

@@ -64,7 +64,6 @@ public class AriaEventRouter : MonoBehaviour
 
     private void Update()
     {
-        // Drain all WebSocket messages safely on Unity's main thread
         while (_incomingQueue.TryDequeue(out string rawJson))
         {
             if (rawJson.Contains("\"_ws_open\""))

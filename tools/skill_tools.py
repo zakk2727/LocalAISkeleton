@@ -12,6 +12,11 @@ import docker
 import psutil
 from fastmcp import FastMCP
 
+import fnmatch
+import platform
+
+SANDBOX_ROOT = Path("/ai-platform").resolve()
+
 TOOLS_DIR = "/ai-platform/tools"
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
@@ -35,7 +40,7 @@ MEMORY_STORE_CLI = "/ai-platform/tools/memory_store.py"
 PG_SCHEMA_CLI = "/ai-platform/tools/pg_schema.py"
 PG_QUERY_CLI = "/ai-platform/tools/pg_query.py"
 CRON_CLI = "/ai-platform/tools/cron_tool.py"
-SKILLS_ROOT = Path("./skills").resolve()
+SKILLS_ROOT = Path("/ai-platform/skills").resolve()
 WORKSPACE_DIR = "/ai-platform/workspace/"
 CHECKPOINT_PATH = os.path.join(WORKSPACE_DIR, "_checkpoint.json")
 NOTES_DIR = os.path.join(WORKSPACE_DIR, "notes/")
@@ -404,6 +409,175 @@ def get_vram_usage() -> Dict[str, Any]:
         stats["docker_error"] = f"Docker SDK failed: {e}"
 
     return stats
+
+def _resolve_sandbox_path(path_str: str) -> Path:
+    """Resolve paths relative to /ai-platform and block directory traversal."""
+    candidate = Path(path_str)
+    if not candidate.is_absolute():
+        candidate = SANDBOX_ROOT / candidate
+    resolved = candidate.resolve()
+    if resolved != SANDBOX_ROOT and SANDBOX_ROOT not in resolved.parents:
+        raise PermissionError(f"Access denied outside {SANDBOX_ROOT}: {path_str}")
+    return resolved
+
+
+@mcp.tool()
+def read_file(file_path: str, offset: int = 1, limit: int = 200) -> str:
+    """Read lines from a file in /ai-platform (1-indexed offset, capped limit)."""
+    target = _resolve_sandbox_path(file_path)
+    if not target.is_file():
+        return f"Error: File not found: {file_path}"
+
+    start_idx = max(0, int(offset) - 1)
+    max_lines = max(1, min(int(limit), 2000))
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    slice_lines = lines[start_idx : start_idx + max_lines]
+
+    numbered = [
+        f"{idx + start_idx + 1}: {line}" for idx, line in enumerate(slice_lines)
+    ]
+    header = f"File: {target} (lines {start_idx + 1}-{start_idx + len(slice_lines)} of {len(lines)})"
+    return header + "\n" + "\n".join(numbered)
+
+
+@mcp.tool()
+def write_file(file_path: str, content: str) -> str:
+    """Create or overwrite a file in /ai-platform."""
+    target = _resolve_sandbox_path(file_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"Successfully wrote {len(content)} bytes to {target}"
+
+
+@mcp.tool()
+def edit_file(file_path: str, old_string: str, new_string: str) -> str:
+    """Replace an exact occurrence of old_string with new_string in a file."""
+    target = _resolve_sandbox_path(file_path)
+    if not target.is_file():
+        return f"Error: File not found: {file_path}"
+
+    text = target.read_text(encoding="utf-8")
+    count = text.count(old_string)
+    if count == 0:
+        return f"Error: old_string not found in {file_path}"
+    if count > 1:
+        return f"Error: old_string appears {count} times in {file_path}; provide more surrounding context."
+
+    updated = text.replace(old_string, new_string, 1)
+    target.write_text(updated, encoding="utf-8")
+    return f"Successfully edited {target}"
+
+
+@mcp.tool()
+def file_glob_search(pattern: str, path: str = "/ai-platform") -> list[str]:
+    """Find files matching a glob pattern inside /ai-platform."""
+    base = _resolve_sandbox_path(path)
+    if not base.exists():
+        return []
+
+    ignored = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+    matches: list[str] = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in ignored]
+        for fname in files:
+            full_path = Path(root) / fname
+            rel_path = str(full_path.relative_to(base))
+            if fnmatch.fnmatch(fname, pattern) or fnmatch.fnmatch(rel_path, pattern):
+                matches.append(str(full_path))
+                if len(matches) >= 500:
+                    return matches
+    return sorted(matches)
+
+
+@mcp.tool()
+def grep_search(
+    pattern: str,
+    path: str = "/ai-platform",
+    glob: str = "*",
+    case_sensitive: bool = True,
+) -> list[dict[str, Any]]:
+    """Search file contents using a regex pattern inside /ai-platform."""
+    base = _resolve_sandbox_path(path)
+    flags = 0 if case_sensitive else re.IGNORECASE
+    regex = re.compile(pattern, flags)
+
+    ignored = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+    results: list[dict[str, Any]] = []
+
+    files_to_scan = [base] if base.is_file() else []
+    if base.is_dir():
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in ignored]
+            for fname in files:
+                if fnmatch.fnmatch(fname, glob):
+                    files_to_scan.append(Path(root) / fname)
+
+    for fpath in files_to_scan:
+        try:
+            text = fpath.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if regex.search(line):
+                results.append(
+                    {
+                        "file": str(fpath),
+                        "line": line_no,
+                        "text": line[:300],
+                    }
+                )
+                if len(results) >= 200:
+                    return results
+    return results
+
+
+@mcp.tool()
+async def exec_shell_command(
+    command: str,
+    cwd: str = "/ai-platform",
+    timeout: int = 60,
+) -> dict[str, Any]:
+    """Execute a shell command inside the open-terminal sandbox."""
+    work_dir = _resolve_sandbox_path(cwd)
+    proc = await asyncio.create_subprocess_shell(
+        command,
+        cwd=str(work_dir),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": f"Command timed out after {timeout}s",
+        }
+
+    return {
+        "exit_code": proc.returncode,
+        "stdout": stdout_b.decode("utf-8", errors="replace")[:16000],
+        "stderr": stderr_b.decode("utf-8", errors="replace")[:8000],
+    }
+
+
+@mcp.tool()
+def get_info() -> dict[str, Any]:
+    """Return runtime environment, OS, CPU, RAM, and workspace info."""
+    mem = psutil.virtual_memory()
+    return {
+        "hostname": platform.node(),
+        "os": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine(),
+        "python": platform.python_version(),
+        "cwd": str(SANDBOX_ROOT),
+        "cpu_count": os.cpu_count(),
+        "ram_total_mb": mem.total // (1024 * 1024),
+        "ram_available_mb": mem.available // (1024 * 1024),
+        "timestamp": datetime.now().isoformat(),
+    }
 
 if __name__ == "__main__":
     mcp.run()

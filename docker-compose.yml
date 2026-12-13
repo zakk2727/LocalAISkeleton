@@ -56,7 +56,7 @@ services:
     command: >
       --models-preset /models/presets.ini
       --jinja
-      --tools all
+      --slots
 
   # 1b. DEDICATED EMBEDDING SERVER (CPU Bound - Needs high thread count for fast indexing)
   llama-cpp-embedding:

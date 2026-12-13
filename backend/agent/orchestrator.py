@@ -1,21 +1,27 @@
-import os
 import asyncio
 import json
+import os
 import time
 import uuid
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 import redis.asyncio as redis
-from adapters.adapter import Adapter, LLAMA_SERVER_TOOL_NAMES
+from adapters.adapter import Adapter
 from core.database import db
-from mcp_manager import MCPToolManager
-from contextvars import ContextVar
 from dotenv import load_dotenv
+from mcp_manager import MCPToolManager
 
-_active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar("_active_orchestrator", default=None)
+_active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar(
+    "_active_orchestrator", default=None
+)
+_active_worker_ctx: ContextVar[Optional[Dict[str, str]]] = ContextVar(
+    "_active_worker_ctx", default=None
+)
 
-# Anchor to the canonical .env regardless of CWD (utils/ -> /ai-platform/).
-_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+_ENV_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"
+)
 load_dotenv(_ENV_PATH)
 
 _REDIS_PASS = os.getenv("REDIS_PASSWORD")
@@ -23,16 +29,16 @@ REDIS_URL = f"redis://:{_REDIS_PASS}@redis-cache:6379/0"
 
 SUBAGENT_PROFILES = {
     "researcher": (
-        "You are a focused Research Sub-Agent. Use SearXNG and Qdrant tools to gather verified facts. "
-        "Save raw findings to /ai-platform/workspace/tmp/ when appropriate and return a concise summary."
+        "You are a focused Research Sub-Agent. Use SearXNG, Qdrant, and read_agent_bus to gather verified facts. "
+        "Broadcast key discoveries via publish_agent_message and return a concise summary."
     ),
     "coder": (
-        "You are a Software Engineering Sub-Agent. Write clean, production-ready code inside /ai-platform. "
-        "Verify syntax and tests before reporting completion."
+        "You are a Software Engineering Sub-Agent. Check read_agent_bus for sibling findings, write clean code "
+        "inside /ai-platform, verify syntax/tests, and publish artifacts via publish_agent_message."
     ),
     "analyst": (
-        "You are a Log & Data Analyst Sub-Agent. Inspect bulky logs or datasets, identify root causes, "
-        "and return only actionable bullet points."
+        "You are a Log & Data Analyst Sub-Agent. Inspect bulky logs or datasets, share root-cause findings via "
+        "publish_agent_message, and return only actionable bullet points."
     ),
 }
 
@@ -82,10 +88,43 @@ ORCHESTRATOR_TOOLS = [
     },
 ]
 
+WORKER_BUS_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "publish_agent_message",
+            "description": "Send a discovery, artifact path, or handoff note over the session Redis bus to sibling agents and ARIA.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_role": {"type": "string", "description": "Target role ('aria', 'researcher', 'coder', 'analyst', or 'all')."},
+                    "topic": {"type": "string", "description": "Short topic tag for this message."},
+                    "message": {"type": "string", "description": "Structured finding or instruction."},
+                },
+                "required": ["target_role", "topic", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_agent_bus",
+            "description": "Read recent messages and discoveries posted by sibling sub-agents on this session's Redis stream.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Max recent entries to read (default 15)."}
+                },
+            },
+        },
+    },
+]
+
 ROLE_RESTRICTED_TOOLS = {
     "search_wikipedia": {"researcher"},
     "extract_wikipedia_tables": {"researcher"},
 }
+
 
 def _parse_uuid(val: Optional[str]) -> Optional[uuid.UUID]:
     if not val:
@@ -95,6 +134,7 @@ def _parse_uuid(val: Optional[str]) -> Optional[uuid.UUID]:
     except (ValueError, AttributeError):
         return None
 
+
 class SubAgentOrchestrator:
     def __init__(self, session, mcp_manager: MCPToolManager):
         self.session = session
@@ -102,27 +142,134 @@ class SubAgentOrchestrator:
         self.redis = redis.from_url(REDIS_URL, decode_responses=True)
         self.active_workers: Dict[str, asyncio.Task] = {}
         self._worker_meta: Dict[str, Dict[str, Any]] = {}
-        
+        self._bus_task: Optional[asyncio.Task] = None
+
+    @property
+    def bus_channel(self) -> str:
+        return f"aria:bus:{self.session.session_id}"
+
+    @property
+    def stream_key(self) -> str:
+        return f"aria:stream:{self.session.session_id}"
+
     def bind_context(self):
-        """Bind this session's orchestrator to the current async task context."""
         return _active_orchestrator.set(self)
-    
+
     @staticmethod
     def reset_context(token) -> None:
-        """Restore the previous context state using the token from bind_context()."""
         if token is not None:
             _active_orchestrator.reset(token)
-    
+
+    async def start_bus_listener(self) -> None:
+        """Subscribe to Redis Pub/Sub so worker completions and peer messages inject into session.inbox."""
+        if self._bus_task and not self._bus_task.done():
+            return
+        self._bus_task = self.session.spawn_background_task(
+            self._listen_redis_bus(), label=f"redis-bus:{self.session.session_id[:8]}"
+        )
+
+    async def stop_bus_listener(self) -> None:
+        if self._bus_task and not self._bus_task.done():
+            self._bus_task.cancel()
+        await self.redis.aclose()
+
+    async def publish_bus_event(
+        self,
+        event_type: str,
+        sender_role: str,
+        sender_task_id: str,
+        payload: Dict[str, Any],
+        target_role: str = "all",
+    ) -> str:
+        """Persist event to Redis Stream and broadcast over Redis Pub/Sub."""
+        envelope = {
+            "timestamp_ms": int(time.time() * 1000),
+            "session_id": self.session.session_id,
+            "event_type": event_type,
+            "sender_role": sender_role,
+            "sender_task_id": sender_task_id,
+            "target_role": target_role,
+            "payload": payload,
+        }
+        raw = json.dumps(envelope)
+        entry_id = await self.redis.xadd(self.stream_key, {"envelope": raw}, maxlen=500, approximate=True)
+        await self.redis.publish(self.bus_channel, raw)
+        return str(entry_id)
+
+    async def read_stream_history(self, limit: int = 15) -> List[Dict[str, Any]]:
+        """Read recent inter-agent envelopes from the Redis Stream."""
+        capped = max(1, min(int(limit), 50))
+        entries = await self.redis.xrevrange(self.stream_key, count=capped)
+        items: List[Dict[str, Any]] = []
+        for entry_id, fields in reversed(entries):
+            try:
+                parsed = json.loads(fields.get("envelope", "{}"))
+                parsed["stream_id"] = entry_id
+                items.append(parsed)
+            except Exception:
+                continue
+        return items
+
+    async def _listen_redis_bus(self) -> None:
+        """Forward relevant Redis Pub/Sub events into ARIA's non-blocking inbox."""
+        pubsub = self.redis.pubsub()
+        await pubsub.subscribe(self.bus_channel)
+        try:
+            async for msg in pubsub.listen():
+                if msg.get("type") != "message":
+                    continue
+                try:
+                    env = json.loads(msg["data"])
+                except Exception:
+                    continue
+
+                ev_type = env.get("event_type")
+                target = env.get("target_role", "all")
+                sender = env.get("sender_role", "worker")
+                tid = env.get("sender_task_id", "")
+                data = env.get("payload", {})
+
+                if ev_type == "worker_completed":
+                    await self.session.enqueue_event(
+                        {
+                            "type": "background_result",
+                            "source": f"subagent:{sender}:{tid[:8]}",
+                            "content": (
+                                f"[Sub-Agent '{sender}' ({tid[:8]}) completed]\n"
+                                f"{data.get('summary', '')}"
+                            ),
+                        }
+                    )
+                elif ev_type == "agent_message" and target in ("aria", "all"):
+                    await self.session.enqueue_event(
+                        {
+                            "type": "background_result",
+                            "source": f"bus:{sender}:{tid[:8]}",
+                            "content": (
+                                f"[Agent Bus from '{sender}' | topic={data.get('topic', '')}]\n"
+                                f"{data.get('message', '')}"
+                            ),
+                        }
+                    )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await pubsub.unsubscribe(self.bus_channel)
+            await pubsub.aclose()
+
     @classmethod
     def register_with_mcp(cls, mcp_manager: MCPToolManager) -> None:
-        """Register orchestrator tools once into the singleton MCPToolManager."""
         async def _dispatch(tool_name: str, raw_args: str) -> str:
             orch = _active_orchestrator.get()
             if orch is None:
-                return json.dumps({"error": "No active SubAgentOrchestrator bound to this session."})
+                return json.dumps(
+                    {"error": "No active SubAgentOrchestrator bound to this session."}
+                )
 
             args = json.loads(raw_args or "{}")
+
             if tool_name == "spawn_subagent":
+                await orch.start_bus_listener()
                 await orch.session.emit(
                     "status_update",
                     content=f"Spawning {args.get('agent_role', 'worker')} sub-agent...",
@@ -130,20 +277,24 @@ class SubAgentOrchestrator:
                 task_id = await orch.spawn(
                     agent_role=args.get("agent_role", "researcher"),
                     objective=args.get("objective", ""),
-                    model_name=orch.session.active_draft.get("model") or "ARIA-27B-Multimodal",
+                    model_name=orch.session.active_draft.get("model")
+                    or "ARIA-27B-Multimodal",
                     allowed_tools=args.get("allowed_tools"),
                 )
-                return json.dumps({"task_id": task_id, "status": "running"})
-            
+                return json.dumps(
+                    {"task_id": task_id, "status": "running", "bus": orch.bus_channel}
+                )
+
             if tool_name == "check_subagent_status":
                 raw_tid = args.get("task_id")
                 if raw_tid and _parse_uuid(raw_tid) is None:
-                    # Fallback: return all workers in this session if the model passed a role/label instead of a UUID
                     workers = await cls.get_session_workers(orch.session.session_id)
-                    return json.dumps({
-                        "warning": f"'{raw_tid}' is not a valid task UUID; listing all session workers instead.",
-                        "workers": workers,
-                    })
+                    return json.dumps(
+                        {
+                            "warning": f"'{raw_tid}' is not a valid UUID; listing all workers.",
+                            "workers": workers,
+                        }
+                    )
                 workers = await cls.get_session_workers(
                     orch.session.session_id, task_id=raw_tid
                 )
@@ -152,7 +303,7 @@ class SubAgentOrchestrator:
             if tool_name == "cancel_subagent":
                 raw_tid = args.get("task_id", "")
                 if _parse_uuid(raw_tid) is None:
-                    return json.dumps({"error": f"Invalid task_id '{raw_tid}'. Pass the exact UUID returned by spawn_subagent."})
+                    return json.dumps({"error": f"Invalid task_id '{raw_tid}'."})
                 ok = await orch.cancel_worker(raw_tid)
                 return json.dumps({"task_id": raw_tid, "cancelled": ok})
 
@@ -164,532 +315,524 @@ class SubAgentOrchestrator:
                 schema,
                 lambda raw_args, name=t_name: _dispatch(name, raw_args),
             )
-        
-    @staticmethod
-    async def get_task_events(task_id: str) -> List[Dict[str, Any]]:
-        parsed = _parse_uuid(task_id)
-        if parsed is None:
-            return []
 
-        rows = await db.fetch(
-            """
-            SELECT id,
-                   task_id::text AS task_id,
-                   step_num,
-                   event_type,
-                   COALESCE(tool_name, '') AS tool_name,
-                   payload::text AS payload,
-                   tokens_delta,
-                   created_at::text AS created_at
-            FROM public.agent_task_events
-            WHERE task_id = $1
-            ORDER BY id ASC
-            """,
-            parsed,
-        )
-        return [dict(r) for r in rows]
+    async def _execute_worker_bus_tool(self, tool_name: str, raw_args: str) -> str:
+        w_ctx = _active_worker_ctx.get() or {"role": "worker", "task_id": "unknown"}
+        args = json.loads(raw_args or "{}")
+
+        if tool_name == "publish_agent_message":
+            entry_id = await self.publish_bus_event(
+                event_type="agent_message",
+                sender_role=w_ctx["role"],
+                sender_task_id=w_ctx["task_id"],
+                target_role=args.get("target_role", "all"),
+                payload={
+                    "topic": args.get("topic", "update"),
+                    "message": args.get("message", ""),
+                },
+            )
+            return json.dumps({"published": True, "stream_id": entry_id})
+
+        if tool_name == "read_agent_bus":
+            messages = await self.read_stream_history(limit=args.get("limit", 15))
+            return json.dumps({"messages": messages})
+
+        return json.dumps({"error": f"Unknown bus tool: {tool_name}"})
 
     @staticmethod
     async def ensure_schema() -> None:
-        """Ensures the normalized agent_task_ledger table and indexes exist on startup."""
-        await db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS public.agent_task_ledger (
-                id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                task_id uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
-                session_id text REFERENCES public.conversations(session_id) ON DELETE CASCADE,
-                spawn_turn_id int REFERENCES public.conversation_turns(id) ON DELETE SET NULL,
-                parent_task_id uuid REFERENCES public.agent_task_ledger(task_id) ON DELETE CASCADE,
-                agent_role text NOT NULL DEFAULT 'general',
-                model_name text NOT NULL DEFAULT 'ARIA-27B-Multimodal',
-                objective text NOT NULL,
-                status text NOT NULL DEFAULT 'queued',
-                progress_pct int4 NOT NULL DEFAULT 0 CHECK (progress_pct BETWEEN 0 AND 100),
-                current_step text DEFAULT '',
-                active_tool text DEFAULT '',
-                result_summary text DEFAULT '',
-                artifact_path text DEFAULT '',
-                tokens_used int NOT NULL DEFAULT 0,
-                created_at timestamptz NOT NULL DEFAULT now(),
-                updated_at timestamptz NOT NULL DEFAULT now(),
-                completed_at timestamptz
-            );
-            """
-        )
-        await db.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_task_ledger_session_status
-                ON public.agent_task_ledger(session_id, status);
-            """
-        )
-        await db.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_task_ledger_parent_task
-                ON public.agent_task_ledger(parent_task_id)
-                WHERE parent_task_id IS NOT NULL;
-            """
-        )
-        await db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS public.agent_task_events (
-                id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                task_id uuid NOT NULL REFERENCES public.agent_task_ledger(task_id) ON DELETE CASCADE,
-                step_num int NOT NULL,
-                event_type text NOT NULL,       -- 'reasoning', 'tool_call', 'tool_result', 'error'
-                tool_name text,
-                payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-                tokens_delta int DEFAULT 0,
-                created_at timestamptz NOT NULL DEFAULT now());
-            """
-        )
-        await db.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_task_events_task_step
-                ON public.agent_task_events(task_id, step_num);
-            """
-                )
+        if not db.pool:
+            return
+        async with db.pool.acquire() as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.agent_task_ledger (
+                    id uuid PRIMARY KEY,
+                    session_id uuid NOT NULL,
+                    parent_turn_id uuid,
+                    agent_role text NOT NULL,
+                    objective text NOT NULL,
+                    status text NOT NULL DEFAULT 'queued',
+                    progress integer NOT NULL DEFAULT 0,
+                    status_note text DEFAULT '',
+                    tool_whitelist jsonb NOT NULL DEFAULT '[]'::jsonb,
+                    result_summary text,
+                    error_message text,
+                    created_at timestamptz NOT NULL DEFAULT now(),
+                    started_at timestamptz,
+                    completed_at timestamptz
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_task_ledger_session
+                    ON public.agent_task_ledger (session_id, created_at DESC);
 
-    async def _resolve_latest_spawn_turn_id(self) -> Optional[int]:
-        """Finds the most recent assistant turn ID in conversation_turns to link spawn_turn_id."""
-        row = await db.fetchrow(
+                CREATE TABLE IF NOT EXISTS public.agent_task_events (
+                    id bigserial PRIMARY KEY,
+                    task_id uuid NOT NULL REFERENCES public.agent_task_ledger(id) ON DELETE CASCADE,
+                    session_id uuid NOT NULL,
+                    step_num integer NOT NULL,
+                    event_type text NOT NULL,
+                    tool_name text,
+                    summary text NOT NULL,
+                    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+                    created_at timestamptz NOT NULL DEFAULT now()
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_task_events_task
+                    ON public.agent_task_events (task_id, id ASC);
+                """
+            )
+
+    @staticmethod
+    async def get_task_events(task_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        tid = _parse_uuid(task_id)
+        if not db.pool or tid is None:
+            return []
+        async with db.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, task_id::text AS task_id, session_id::text AS session_id,
+                       step_num, event_type, tool_name, summary, payload, created_at
+                FROM public.agent_task_events
+                WHERE task_id = $1::uuid
+                ORDER BY id ASC
+                LIMIT $2
+                """,
+                tid,
+                limit,
+            )
+            results = []
+            for r in rows:
+                item = dict(r)
+                if item.get("created_at"):
+                    item["created_at"] = item["created_at"].isoformat()
+                if isinstance(item.get("payload"), str):
+                    try:
+                        item["payload"] = json.loads(item["payload"])
+                    except Exception:
+                        pass
+                results.append(item)
+            return results
+
+    @staticmethod
+    async def get_session_workers(
+        session_id: str, task_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        sid = _parse_uuid(session_id)
+        if not db.pool or sid is None:
+            return []
+        async with db.pool.acquire() as conn:
+            if task_id:
+                tid = _parse_uuid(task_id)
+                if tid is None:
+                    return []
+                rows = await conn.fetch(
+                    """
+                    SELECT id::text AS task_id, agent_role, objective, status, progress,
+                           status_note, result_summary, error_message, created_at, started_at, completed_at
+                    FROM public.agent_task_ledger
+                    WHERE session_id = $1::uuid AND id = $2::uuid
+                    """,
+                    sid,
+                    tid,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT id::text AS task_id, agent_role, objective, status, progress,
+                           status_note, result_summary, error_message, created_at, started_at, completed_at
+                    FROM public.agent_task_ledger
+                    WHERE session_id = $1::uuid
+                    ORDER BY created_at DESC
+                    LIMIT 20
+                    """,
+                    sid,
+                )
+            results = []
+            for r in rows:
+                item = dict(r)
+                for ts_col in ("created_at", "started_at", "completed_at"):
+                    if item.get(ts_col):
+                        item[ts_col] = item[ts_col].isoformat()
+                results.append(item)
+            return results
+
+    async def _resolve_latest_spawn_turn_id(self, conn) -> Optional[uuid.UUID]:
+        sid = _parse_uuid(self.session.session_id)
+        if sid is None:
+            return None
+        row = await conn.fetchrow(
             """
-            SELECT id
-            FROM public.conversation_turns
-            WHERE session_id = $1 AND role = 'assistant'
-            ORDER BY seq DESC, id DESC
+            SELECT id FROM public.dialogue_turns
+            WHERE session_id = $1::uuid
+              AND (role = 'assistant' OR turn_type = 'tool_call')
+            ORDER BY created_at DESC
             LIMIT 1
             """,
-            self.session.session_id,
+            sid,
         )
-        return int(row["id"]) if row else None
+        return row["id"] if row else None
+
+    async def _record_step_event(
+        self,
+        task_id: str,
+        step_num: int,
+        event_type: str,
+        summary: str,
+        tool_name: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        tid = _parse_uuid(task_id)
+        sid = _parse_uuid(self.session.session_id)
+        if db.pool and tid is not None and sid is not None:
+            try:
+                async with db.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO public.agent_task_events
+                            (task_id, session_id, step_num, event_type, tool_name, summary, payload)
+                        VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::jsonb)
+                        """,
+                        tid,
+                        sid,
+                        step_num,
+                        event_type,
+                        tool_name,
+                        summary,
+                        json.dumps(payload or {}),)
+            except Exception as e:
+                print(f"[Orchestrator] Failed to insert step event for {task_id}: {e}")
+
+            await self.publish_bus_event(
+                event_type="step_event",
+                sender_role=self._worker_meta.get(task_id, {}).get("agent_role", "worker"),
+                sender_task_id=task_id,
+                payload={
+                    "step_num": step_num,
+                    "sub_event": event_type,
+                    "tool_name": tool_name,
+                    "summary": summary,
+                },
+                )
 
     async def spawn(
         self,
         agent_role: str,
         objective: str,
-        model_name: str = "ARIA-27B-Multimodal",
+        model_name: str,
         allowed_tools: Optional[List[str]] = None,
-        parent_task_id: Optional[str] = None,
-        spawn_turn_id: Optional[int] = None,
     ) -> str:
         task_id = str(uuid.uuid4())
-        started_at_monotonic = time.monotonic()
+        tid = uuid.UUID(task_id)
+        sid = _parse_uuid(self.session.session_id)
+        whitelist = allowed_tools or []
 
-        if spawn_turn_id is None:
-            spawn_turn_id = await self._resolve_latest_spawn_turn_id()
-
-        parent_uuid = uuid.UUID(parent_task_id) if parent_task_id else None
-
-        await db.execute(
-            """
-            INSERT INTO public.agent_task_ledger (
-                task_id, session_id, spawn_turn_id, parent_task_id,
-                agent_role, model_name, objective, status,
-                progress_pct, current_step, active_tool
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', 5, 'Initializing worker...', '')
-            """,
-            uuid.UUID(task_id),
-            self.session.session_id,
-            spawn_turn_id,
-            parent_uuid,
-            agent_role,
-            model_name,
-            objective,
-        )
+        if db.pool and sid is not None:
+            async with db.pool.acquire() as conn:
+                parent_turn_id = await self._resolve_latest_spawn_turn_id(conn)
+                await conn.execute(
+                    """
+                    INSERT INTO public.agent_task_ledger
+                        (id, session_id, parent_turn_id, agent_role, objective, status, progress, status_note, tool_whitelist)
+                    VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, 'queued', 0, 'Queued', $6::jsonb)
+                    """,
+                    tid,
+                    sid,
+                    parent_turn_id,
+                    agent_role,
+                    objective,
+                    json.dumps(whitelist),
+                )
 
         self._worker_meta[task_id] = {
             "agent_role": agent_role,
-            "model_name": model_name,
-            "parent_task_id": parent_task_id,
             "objective": objective,
-            "started_monotonic": started_at_monotonic,
-            "tokens_used": 0,
+            "model_name": model_name,
         }
 
-        await self._broadcast_state(
-            task_id=task_id,
-            status="running",
-            progress_pct=5,
-            current_step="Initializing worker...",
+        task = self.session.spawn_background_task(
+            self._run_worker(task_id, agent_role, objective, model_name, allowed_tools),
+            label=f"subagent:{agent_role}:{task_id[:8]}",
         )
-        
-        worker_task = self.session.spawn_background_task(
-            self._run_worker(
-                task_id=task_id,
-                agent_role=agent_role,
-                objective=objective,
-                model_name=model_name,
-                allowed_tools=allowed_tools,
-            ),
-            label=f"{agent_role}:{task_id[:8]}",
+        self.active_workers[task_id] = task
+        task.add_done_callback(lambda _t, k=task_id: self.active_workers.pop(k, None))
+
+        await self._record_step_event(
+            task_id, 0, "spawned", f"Spawned {agent_role} worker: {objective[:120]}"
         )
-        self.active_workers[task_id] = worker_task
         return task_id
 
-    async def cancel_worker(self, task_id: str) -> bool:
-        parsed = _parse_uuid(task_id)
-        if parsed is None:
-            return False
+    def _filter_worker_tools(
+        self, agent_role: str, allowed_tools: Optional[List[str]]
+    ) -> List[Dict[str, Any]]:
+        allow_set = set(allowed_tools) if allowed_tools else None
+        filtered: List[Dict[str, Any]] = []
 
-        task = self.active_workers.pop(task_id, None)
-        if task and not task.done():
-            task.cancel()
+        for tool_def in self.mcp.openai_tools:
+            name = tool_def.get("function", {}).get("name", "")
+            if not name or name in ("spawn_subagent", "check_subagent_status", "cancel_subagent"):
+                continue
+            restricted_roles = ROLE_RESTRICTED_TOOLS.get(name)
+            if restricted_roles and agent_role not in restricted_roles:
+                continue
+            if allow_set is not None and name not in allow_set:
+                continue
+            filtered.append(tool_def)
 
-        await db.execute(
-            """
-            UPDATE public.agent_task_ledger
-            SET status = 'cancelled',
-                current_step = 'Cancelled by user/ARIA',
-                active_tool = '',
-                updated_at = NOW(),
-                completed_at = NOW()
-            WHERE task_id = $1 AND status IN ('queued', 'running')
-            """,
-            parsed,
-        )
+        return filtered + WORKER_BUS_TOOLS
 
-        await self._broadcast_state(
-            task_id=task_id,
-            status="cancelled",
-            progress_pct=0,
-            current_step="Cancelled by user/ARIA",
-        )
-        self._worker_meta.pop(task_id, None)
-        return True
-
-    async def cancel_all(self) -> None:
-        for tid in list(self.active_workers.keys()):
-            await self.cancel_worker(tid)
-
-    async def _record_step_event(
-        self, task_id: str, step_num: int, event_type: str, tool_name: str = "", payload: Optional[Dict[str, Any]] = None
-    ) -> None:
-        try:
-            await db.execute(
-                """
-                INSERT INTO public.agent_task_events (task_id, step_num, event_type, tool_name, payload)
-                VALUES ($1, $2, $3, $4, $5::jsonb)
-                """,
-                uuid.UUID(task_id),
-                step_num,
-                event_type,
-                tool_name or None,
-                json.dumps(payload or {}),
-            )
-        except Exception as exc:
-            print(f"[ARIA-ORCH] Step event insert failed ({event_type}): {exc}")
-
-
-    async def _broadcast_state(
-        self,
-        task_id: str,
-        status: str,
-        progress_pct: int,
-        current_step: str,
-        active_tool: str = "",
-        result_summary: str = "",
-        artifact_path: str = "",
-    ) -> None:
-        meta = self._worker_meta.get(task_id, {})
-        started = meta.get("started_monotonic")
-        elapsed_ms = int((time.monotonic() - started) * 1000) if started else 0
-
-        payload = {
-            "timestamp_ms": int(time.time() * 1000),
-            "session_id": self.session.session_id,
-            "task_id": task_id,
-            "parent_task_id": meta.get("parent_task_id") or "",
-            "agent_role": meta.get("agent_role", "general"),
-            "model_name": meta.get("model_name", "ARIA-27B-Multimodal"),
-            "status": status,
-            "progress_pct": progress_pct,
-            "current_step": current_step,
-            "active_tool": active_tool,
-            "objective": meta.get("objective", ""),
-            "result_summary": result_summary,
-            "artifact_path": artifact_path,
-            "tokens_used": meta.get("tokens_used", 0),
-            "elapsed_ms": elapsed_ms,
-        }
-
-        await self.session.emit("subagent_update", **payload)
-        try:
-            await self.redis.publish(
-                f"aria:agent_events:{self.session.session_id}",
-                json.dumps({"type": "subagent_update", **payload}),
-            )
-        except Exception:
-            pass
-
+    @staticmethod
+    def _trim_worker_messages(messages: List[Dict[str, Any]], token_budget: int) -> List[Dict[str, Any]]:
+        """Drop middle tool exchanges if worker context approaches the slot limit."""
+        char_budget = max(8000, int(token_budget * 3.5))
+        while len(messages) > 6:
+            total_chars = sum(len(json.dumps(m, default=str)) for m in messages)
+            if total_chars <= char_budget:
+                break
+            del messages[2]
+        return messages
+    
     async def _run_worker(
         self,
         task_id: str,
         agent_role: str,
         objective: str,
         model_name: str,
-        allowed_tools: Optional[List[str]],
-    ) -> str:
-        task_uuid = uuid.UUID(task_id)
-        sys_prompt = SUBAGENT_PROFILES.get(agent_role, SUBAGENT_PROFILES["researcher"])
-        history: List[Dict[str, Any]] = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": objective},
-        ]
-        
-        blocked = {"spawn_subagent", "check_subagent_status", "cancel_subagent", "ask_clarification"}
-        tools = [
-            t
-            for t in self.mcp.openai_tools
-            if t["function"]["name"] not in blocked
-            and (
-                t["function"]["name"] not in ROLE_RESTRICTED_TOOLS
-                or agent_role in ROLE_RESTRICTED_TOOLS[t["function"]["name"]]
-            )
-            and (not allowed_tools or t["function"]["name"] in allowed_tools)
-        ]
-
-        max_steps = 100
-        tokens_est = max(1, (len(sys_prompt) + len(objective)) // 4)
+        allowed_tools: Optional[List[str]] = None,
+    ) -> None:
+        tid = _parse_uuid(task_id)
+        ctx_token = _active_worker_ctx.set({"role": agent_role, "task_id": task_id})
+        max_steps = 25
+        assistant_text = ""
 
         try:
-            for step_num in range(1, max_steps + 1):
-                progress = min(90, int((step_num / max_steps) * 85) + 10)
-                step_label = f"Reasoning pass {step_num}/{max_steps}"
-
-                await db.execute(
-                    """
-                    UPDATE public.agent_task_ledger
-                    SET progress_pct = $2,
-                        current_step = $3,
-                        active_tool = '',
-                        tokens_used = $4,
-                        updated_at = NOW()
-                    WHERE task_id = $1
-                    """,
-                    task_uuid,
-                    progress,
-                    step_label,
-                    tokens_est,
-                )
-                await self._broadcast_state(task_id, "running", progress, step_label)
-                
-                assistant_chunks: List[str] = []
-                reasoning_chunks: List[str] = []
-                tool_calls: List[Dict[str, Any]] = []
-
-                async for event in Adapter.call_llm_events(model_name, history, tools=tools):
-                    if event["type"] == "content":
-                        assistant_chunks.append(event["chunk"])
-                    elif event["type"] == "reasoning":
-                        reasoning_chunks.append(event["chunk"])
-                    elif event["type"] == "tool_call":
-                        tool_calls.append(event["tool_call"])
-
-                reply = "".join(assistant_chunks).strip()
-                reasoning_text = "".join(reasoning_chunks).strip()
-                tokens_est += max(1, (len(reply) + len(reasoning_text)) // 4)
-                if task_id in self._worker_meta:
-                    self._worker_meta[task_id]["tokens_used"] = tokens_est
-
-                if not tool_calls:
-                    if not reply and step_num < max_steps:
-                        history.append({
-                            "role": "user",
-                            "content": "Provide a clear, concise final summary of your findings now (no tool calls).",
-                        })
-                        continue
-
-                    final_summary = reply or reasoning_text or "(Sub-agent completed with no text output.)"
-                    await db.execute(
+            if db.pool and tid is not None:
+                async with db.pool.acquire() as conn:
+                    await conn.execute(
                         """
                         UPDATE public.agent_task_ledger
-                        SET status = 'completed',
-                            progress_pct = 100,
-                            current_step = 'Completed',
-                            active_tool = '',
-                            result_summary = $2,
-                            tokens_used = $3,
-                            updated_at = NOW(),
-                            completed_at = NOW()
-                        WHERE task_id = $1
+                        SET status = 'running', started_at = now(), status_note = 'Running'
+                        WHERE id = $1::uuid
                         """,
-                        task_uuid,
-                        final_summary,
-                        tokens_est,
+                        tid,
                     )
-                    await self._record_step_event(
-                        task_id, step_num, "completion", payload={"summary": final_summary[:1000]}
+
+            system_prompt = SUBAGENT_PROFILES.get(
+                agent_role, SUBAGENT_PROFILES["researcher"]
+            )
+            prior_bus = await self.read_stream_history(limit=10)
+            bus_context = ""
+            if prior_bus:
+                bus_context = (
+                    "\n\nRecent Session Redis Bus Messages:\n"
+                    + json.dumps(prior_bus, indent=2)
+                )
+
+            messages: List[Dict[str, Any]] = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Objective:\n{objective}{bus_context}"},
+            ]
+            worker_tools = self._filter_worker_tools(agent_role, allowed_tools)
+            slot_ctx_limit = await Adapter.get_slot_ctx_size(
+                model_name, headroom_ratio=0.80
+            )
+
+            final_text = ""
+            for step in range(1, max_steps + 1):
+                messages = self._trim_worker_messages(messages, slot_ctx_limit)
+                progress = min(95, int((step / max_steps) * 100))
+
+                if db.pool and tid is not None:
+                    async with db.pool.acquire() as conn:
+                        await conn.execute(
+                            """
+                            UPDATE public.agent_task_ledger
+                            SET progress = $2, status_note = $3
+                            WHERE id = $1::uuid
+                            """,
+                            tid,
+                            progress,
+                            f"Step {step}/{max_steps}",
+                        )
+
+                assistant_text = ""
+                tool_calls: List[Dict[str, Any]] = []
+
+                async for ev in Adapter.call_llm_events(
+                    model_name=model_name,
+                    messages=messages,
+                    tools=worker_tools,
+                    allow_default_tools=False,
+                    reasoning_control=False,
+                ):
+                    ev_type = ev.get("type")
+                    if ev_type == "content":
+                        assistant_text += ev.get("chunk", "")
+                    elif ev_type == "tool_call":
+                        tool_calls.append(ev["tool_call"])
+
+                if not tool_calls:
+                    final_text = (
+                        assistant_text.strip()
+                        or "Task completed with no text output."
                     )
-                    await self._broadcast_state(
-                        task_id=task_id,
-                        status="completed",
-                        progress_pct=100,
-                        current_step="Completed",
-                        result_summary=final_summary,
-                    )
-                    return final_summary
+                    break
 
                 formatted_tcs = [
                     {
-                        "id": tc["id"],
+                        "id": tc["id"] or f"call_{uuid.uuid4().hex[:8]}",
                         "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": tc["arguments"],
+                        },
                     }
                     for tc in tool_calls
                 ]
-                history.append({"role": "assistant", "content": reply or None, "tool_calls": formatted_tcs})
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": assistant_text or None,
+                        "tool_calls": formatted_tcs,
+                    }
+                )
 
-                for tc in tool_calls:
-                    tool_name = tc["name"]
-                    tool_label = f"Executing {tool_name}"
-
-                    await db.execute(
-                        """
-                        UPDATE public.agent_task_ledger
-                        SET progress_pct = $2,
-                            current_step = $3,
-                            active_tool = $4,
-                            tokens_used = $5,
-                            updated_at = NOW()
-                        WHERE task_id = $1
-                        """,
-                        task_uuid,
-                        progress,
-                        tool_label,
-                        tool_name,
-                        tokens_est,
-                    )
-                    await self._broadcast_state(
-                        task_id=task_id,
-                        status="running",
-                        progress_pct=progress,
-                        current_step=tool_label,
-                        active_tool=tool_name,
-                    )
-                    await self._record_step_event(task_id, step_num, "tool_call", tool_name=tool_name, payload={"arguments": tc["arguments"]})
-
-                    if self.mcp.is_known_tool(tool_name):
-                        res = await self.mcp.execute_tool(tool_name, tc["arguments"])
-                    elif tool_name in LLAMA_SERVER_TOOL_NAMES:
-                        res = await Adapter.execute_llama_server_tool(model_name, tool_name, tc["arguments"], cwd="/ai-platform")
-                    else:
-                        res = json.dumps({"error": f"Unknown tool '{tool_name}'"})
-
-                    if len(res) > 12000:
-                        res = res[:12000] + "\n...[TRUNCATED]..."
-
-                    tokens_est += max(1, len(res) // 4)
-                    if task_id in self._worker_meta:
-                        self._worker_meta[task_id]["tokens_used"] = tokens_est
+                for tc_obj in formatted_tcs:
+                    t_name = tc_obj["function"]["name"]
+                    t_args = tc_obj["function"]["arguments"]
 
                     await self._record_step_event(
-                        task_id, step_num, "tool_result", tool_name=tool_name, payload={"preview": res[:1000]}
+                        task_id,
+                        step,
+                        "tool_call",
+                        f"Calling {t_name}",
+                        tool_name=t_name,
+                        payload={"arguments": t_args[:1000]},
                     )
-                    history.append({"role": "tool", "tool_call_id": tc["id"], "content": res})
 
-            raise RuntimeError(f"Sub-agent exceeded maximum step budget ({max_steps}).")
+                    if t_name in ("publish_agent_message", "read_agent_bus"):
+                        tool_output = await self._execute_worker_bus_tool(
+                            t_name, t_args
+                        )
+                    else:
+                        tool_output = await self.mcp.execute_tool(t_name, t_args)
+
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_obj["id"],
+                            "name": t_name,
+                            "content": str(tool_output)[:16000],
+                        }
+                    )
+            else:
+                final_text = (
+                    assistant_text.strip()
+                    or f"Reached max step limit ({max_steps})."
+                )
+
+            if db.pool and tid is not None:
+                async with db.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE public.agent_task_ledger
+                        SET status = 'completed',
+                            progress = 100,
+                            status_note = 'Completed',
+                            result_summary = $2,
+                            completed_at = now()
+                        WHERE id = $1::uuid
+                        """,
+                        tid,
+                        final_text,
+                    )
+
+            await self._record_step_event(
+                task_id, max_steps, "completed", final_text[:300]
+            )
+            await self.publish_bus_event(
+                event_type="worker_completed",
+                sender_role=agent_role,
+                sender_task_id=task_id,
+                target_role="aria",
+                payload={"summary": final_text},
+            )
 
         except asyncio.CancelledError:
-            await db.execute(
-                """
-                UPDATE public.agent_task_ledger
-                SET status = 'cancelled',
-                    current_step = 'Cancelled',
-                    active_tool = '',
-                    updated_at = NOW(),
-                    completed_at = COALESCE(completed_at, NOW())
-                WHERE task_id = $1
-                """,
-                task_uuid,
+            if db.pool and tid is not None:
+                async with db.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE public.agent_task_ledger
+                        SET status = 'cancelled',
+                            status_note = 'Cancelled',
+                            completed_at = now()
+                        WHERE id = $1::uuid AND status IN ('queued', 'running')
+                        """,
+                        tid,
+                    )
+            await self.publish_bus_event(
+                event_type="worker_cancelled",
+                sender_role=agent_role,
+                sender_task_id=task_id,
+                target_role="aria",
+                payload={"reason": "cancelled"},
             )
             raise
-        except Exception as exc:
-            err_msg = str(exc)[:500]
-            await db.execute(
-                """
-                UPDATE public.agent_task_ledger
-                SET status = 'failed',
-                    current_step = $2,
-                    active_tool = '',
-                    tokens_used = $3,
-                    updated_at = NOW(),
-                    completed_at = NOW()
-                WHERE task_id = $1
-                """,
-                task_uuid,
-                f"Error: {err_msg}",
-                tokens_est,
+
+        except Exception as e:
+            err_msg = str(e)
+            if db.pool and tid is not None:
+                async with db.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE public.agent_task_ledger
+                        SET status = 'failed',
+                            status_note = 'Failed',
+                            error_message = $2,
+                            completed_at = now()
+                        WHERE id = $1::uuid
+                        """,
+                        tid,
+                        err_msg,
+                    )
+            await self._record_step_event(
+                task_id, 0, "error", f"Worker failed: {err_msg[:300]}"
             )
-            await self._record_step_event(task_id, max_steps, "error", payload={"error": err_msg})
-            await self._broadcast_state(
-                task_id=task_id,
-                status="failed",
-                progress_pct=0,
-                current_step=f"Error: {err_msg}",
+            await self.publish_bus_event(
+                event_type="worker_completed",
+                sender_role=agent_role,
+                sender_task_id=task_id,
+                target_role="aria",
+                payload={"summary": f"Sub-agent failed with error: {err_msg}"},
             )
-            raise
+
         finally:
-            self.active_workers.pop(task_id, None)
-            self._worker_meta.pop(task_id, None)
+            _active_worker_ctx.reset(ctx_token)
 
-    @staticmethod
-    async def get_session_workers(session_id: str, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Fetches normalized worker rows formatted for GET /sessions/{session_id}/agents and check_subagent_status."""
-        parsed_tid = _parse_uuid(task_id)
-        if parsed_tid:
-            rows = await db.fetch(
-                """
-                SELECT
-                    task_id::text AS task_id,
-                    parent_task_id::text AS parent_task_id,
-                    spawn_turn_id,
-                    agent_role,
-                    model_name,
-                    status,
-                    progress_pct,
-                    COALESCE(current_step, '') AS current_step,
-                    COALESCE(active_tool, '') AS active_tool,
-                    objective,
-                    COALESCE(result_summary, '') AS result_summary,
-                    COALESCE(artifact_path, '') AS artifact_path,
-                    tokens_used,
-                    EXTRACT(EPOCH FROM (COALESCE(completed_at, NOW()) - created_at)) * 1000 AS elapsed_ms
-                FROM public.agent_task_ledger
-                WHERE session_id = $1 AND task_id = $2
-                ORDER BY id ASC
-                """,
-                session_id,
-                parsed_tid,
-            )
-        else:
-            rows = await db.fetch(
-                """
-                SELECT
-                    task_id::text AS task_id,
-                    parent_task_id::text AS parent_task_id,
-                    spawn_turn_id,
-                    agent_role,
-                    model_name,
-                    status,
-                    progress_pct,
-                    COALESCE(current_step, '') AS current_step,
-                    COALESCE(active_tool, '') AS active_tool,
-                    objective,
-                    COALESCE(result_summary, '') AS result_summary,
-                    COALESCE(artifact_path, '') AS artifact_path,
-                    tokens_used,
-                    EXTRACT(EPOCH FROM (COALESCE(completed_at, NOW()) - created_at)) * 1000 AS elapsed_ms
-                FROM public.agent_task_ledger
-                WHERE session_id = $1
-                ORDER BY id ASC
-                """,
-                session_id,
-            )
+    async def cancel_worker(self, task_id: str) -> bool:
+        task = self.active_workers.get(task_id)
+        if task and not task.done():
+            task.cancel()
+            return True
 
-        workers = []
-        for r in rows:
-            item = dict(r)
-            item["elapsed_ms"] = int(item["elapsed_ms"] or 0)
-            workers.append(item)
-        return workers
+        tid = _parse_uuid(task_id)
+        if db.pool and tid is not None:
+            async with db.pool.acquire() as conn:
+                res = await conn.execute(
+                    """
+                    UPDATE public.agent_task_ledger
+                    SET status = 'cancelled', status_note = 'Cancelled', completed_at = now()
+                    WHERE id = $1::uuid AND status IN ('queued', 'running')
+                    """,
+                    tid,
+                )
+                return res.endswith("1")
+        return False
+
+    async def cancel_all(self) -> None:
+        tasks = list(self.active_workers.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.active_workers.clear()
