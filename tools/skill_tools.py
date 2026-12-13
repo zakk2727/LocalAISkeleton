@@ -1,17 +1,33 @@
+import asyncio
+import json
 import os
 import re
-import shlex
-from pathlib import Path
-import json
-from datetime import datetime
-from typing import Any, Dict
 import subprocess
-import psutil
-import docker
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict
 
+import docker
+import psutil
 from fastmcp import FastMCP
 
+TOOLS_DIR = "/ai-platform/tools"
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+
+from memory_store import (
+    async_add,
+    async_digest,
+    async_list,
+    async_promote,
+    async_recall,
+    async_stats,
+)
 from wikipedia_tool import search_wikipedia, extract_wikipedia_tables
+from conversation_insights import extract_session, resolve_session
+
+
 
 mcp = FastMCP("ARIA-tools")
 
@@ -38,60 +54,85 @@ def _memory_run(*args: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def memory_add(text: str, user: str = "zakk", source: str = "manual", no_refresh: bool = False) -> dict[str, Any]:
+async def memory_add(
+    text: str,
+    user: str = "zakk",
+    source: str = "manual",
+    no_refresh: bool = False,
+) -> dict[str, Any]:
     """Store a durable user preference/observation in the user-memory store.
 
     Use for stable facts (preferences, stack, conventions). Auto-refreshes the
     LLM digest when the pending-observation trigger is hit. Returns status JSON.
     """
-    cmd = ["add", text]
-    if no_refresh:
-        cmd.append("--no-refresh")
-    cmd += ["--user", user, "--source", source]
-    return _memory_run(*cmd)
+    return await async_add(text=text, user=user, source=source, no_refresh=no_refresh)
 
 
 @mcp.tool()
-def memory_recall(query: str, user: str = "zakk", top_k: int = 5) -> dict[str, Any]:
+async def memory_recall(
+    query: str,
+    user: str = "zakk",
+    top_k: int = 5,
+) -> dict[str, Any]:
     """Two-stage retrieval (bge-m3 recall + bge-reranker-large rerank) over stored user memory.
 
     Returns reranked observations plus the current digest when fresh.
     """
-    return _memory_run("recall", query, "--user", user, "--top-k", top_k)
+    return await async_recall(query=query, user=user, top_k=top_k)
 
 
 @mcp.tool()
-def memory_digest(user: str = "zakk", force: bool = False) -> dict[str, Any]:
+async def memory_digest(user: str = "zakk", force: bool = False) -> dict[str, Any]:
     """(Re)generate the LLM digest of stored user preferences. Skips unless forced or trigger hit."""
-    cmd = ["digest", "--user", user]
-    if force:
-        cmd.append("--force")
-    return _memory_run(*cmd)
+    return await async_digest(user=user, force=force)
 
 
 @mcp.tool()
-def memory_stats(user: str = "zakk") -> dict[str, Any]:
+async def memory_stats(user: str = "zakk") -> dict[str, Any]:
     """Counts per kind, pending observations since last digest, and last digest timestamp."""
-    return _memory_run("stats", "--user", user)
+    return await async_stats(user=user)
 
 
 @mcp.tool()
-def memory_list(user: str = "zakk", kind: str = None, limit: int = 50) -> list[dict[str, Any]]:
+async def memory_list(
+    user: str = "zakk",
+    kind: str = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
     """List stored memory items (optionally filtered by kind: observation|digest), newest first."""
-    cmd = ["list", "--user", user, "--limit", limit]
-    if kind:
-        cmd += ["--kind", kind]
-    return _memory_run(*cmd)
+    return await async_list(user=user, kind=kind, limit=limit)
 
 
 @mcp.tool()
-def memory_promote(pg_id: int) -> dict[str, Any]:
+async def memory_promote(pg_id: int) -> dict[str, Any]:
     """Promote a confirmed transient observation to stable (confidence 1.0).
 
     Use when Zakk explicitly confirms a transient fact. Takes the PG id from
     memory_list; updates the PG row and syncs the matching Qdrant point payload.
     """
-    return _memory_run("promote", "--pg-id", pg_id)
+    return await async_promote(pg_id=pg_id)
+
+@mcp.tool()
+async def extract_session_insights(
+    session_id: str,
+    user: str = "zakk",
+    no_refresh: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Extract durable user preferences and facts from one archived conversation session.
+
+    Requires a session_id (full ID or unique prefix). Set dry_run=True to preview
+    extracted facts without storing them in Postgres or Qdrant.
+    """
+    full_sid = await asyncio.to_thread(resolve_session, session_id)
+    if not full_sid:
+        return {"error": f"No conversation session matching '{session_id}'."}
+    return await extract_session(
+        session_id=full_sid,
+        user=user,
+        no_refresh=no_refresh,
+        dry_run=dry_run,
+    )
 
 @mcp.tool()
 def list_existing_skills() -> list[dict[str, str]]:
@@ -320,6 +361,7 @@ def _cron_run(*args: str) -> Dict[str, Any]:
 @mcp.tool()
 def get_vram_usage() -> Dict[str, Any]:
     """Collects VRAM usage via nvidia-smi, system memory via psutil, and active containers via the Docker SDK."""
+    
     stats: Dict[str, Any] = {
         "gpu_info": [],
         "system_info": {},

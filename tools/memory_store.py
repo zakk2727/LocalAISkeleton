@@ -5,6 +5,8 @@ Storage:  Qdrant `user_preferences` (bge-m3, 1024d, cosine) + Postgres `user_pre
 Retrieval: vector recall -> bge-reranker-large rerank -> top-k
 Digest:    ARIA-27B-Multimodal summarizes observations; auto-refresh at N new observations
 
+Supports both direct async imports (for FastMCP tools) and CLI execution.
+
 Subcommands:
   init                       create Qdrant collection + PG tables (idempotent)
   add TEXT [--user U]        store an observation (auto-digest when trigger hit)
@@ -15,19 +17,20 @@ Subcommands:
   stats                     counts + digest age
 """
 import argparse
+import asyncio
 import json
 import os
 import sys
 import time
 import uuid
-import urllib.error
-import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from typing import Any, Optional
+
+import httpx
+import psycopg2
 from dotenv import load_dotenv
 
-import psycopg2
-
-# Anchor to the canonical .env regardless of CWD (tools/ -> /ai-platform/).
 _ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 load_dotenv(_ENV_PATH)
 
@@ -52,48 +55,6 @@ CFG = {
     "digest_stale_days": 7,
 }
 
-
-def now_iso():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def http_json(url, payload=None, method=None):
-    data = None
-    if payload is not None:
-        data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"},
-        method=method or ("POST" if data is not None else "GET"),
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=300) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code} from {url}: {e.read().decode()[:500]}") from None
-
-
-# ---------- embedding / rerank / llm ----------
-
-def embed(texts):
-    if isinstance(texts, str):
-        texts = [texts]
-    d = http_json(CFG["embed_url"], {"model": CFG["embed_model"], "input": texts, "dimensions": CFG["dims"]})
-    return [p["embedding"] for p in d["data"]]
-
-
-def rerank(query, docs):
-    if not docs:
-        return []
-    d = http_json(CFG["rerank_url"], {
-        "model": CFG["rerank_model"], "query": query,
-        "texts": [x["text"] for x in docs],
-    })
-    for item in d:
-        docs[item["index"]]["rerank_score"] = item["score"]
-    docs.sort(key=lambda x: x.get("rerank_score", -1e9), reverse=True)
-    return docs
-
-
 DIGEST_SYS = (
     "You are ARIA, a precise assistant maintaining a persistent user-profile memory. "
     "Merge the raw observations into the previous digest. Output a compact digest (max 120 words) "
@@ -102,83 +63,135 @@ DIGEST_SYS = (
     "Keep only durable facts; discard one-off chatter. No markdown headers, no preamble."
 )
 
-
-def llm_digest(user_id):
-    obs = observations_since(user_id)
-    if not obs and not latest_digest(user_id):
-        raise RuntimeError("nothing to digest")
-    prev = latest_digest(user_id)
-    prev_txt = prev["content"] if prev else "(none)"
-    obs_txt = "\n".join(f"- {o['content']}" for o in obs[:100])
-    for attempt in range(2):
-        resp = http_json(CFG["llm_url"], {
-            "model": CFG["llm_model"],
-            "messages": [
-                {"role": "system", "content": DIGEST_SYS},
-                {"role": "user", "content": (
-                    f"PREVIOUS DIGEST:\n{prev_txt}\n\n"
-                    f"RAW OBSERVATIONS ({len(obs)}):\n{obs_txt}\n\n"
-                    "Write the updated digest now."
-                    + ("\nNOTE: keep internal reasoning under 80 tokens." if attempt else "")
-                )},
-            ],
-            "temperature": 0.2,
-            "max_tokens": 1500,
-        })
-        msg = resp["choices"][0]["message"]
-        text = (msg.get("content") or "").strip()
-        if len(text) >= 20:
-            return text
-        # Reasoning-model fallback: if content is empty, the final answer may
-        # have landed in reasoning_content; retry with a tighter reasoning budget.
-        if len((msg.get("reasoning_content") or "").strip()) < 20:
-            raise RuntimeError("digest generation produced no usable output")
-    raise RuntimeError("digest generation produced no usable output after retry")
+_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
 
-# ---------- qdrant ----------
+def get_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+    return _HTTP_CLIENT
 
-def _q_status():
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+async def http_json(url: str, payload: Any = None, method: Optional[str] = None) -> Any:
+    client = get_http_client()
+    req_method = method or ("POST" if payload is not None else "GET")
+    resp = await client.request(req_method, url, json=payload)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code} from {url}: {resp.text[:500]}")
+    return resp.json()
+
+
+@contextmanager
+def pg_session():
+    con = psycopg2.connect(**CFG["pg"])
+    con.autocommit = True
     try:
-        r = http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}")
-        return r.get("result", {}).get("status")
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            raise
+        with con.cursor() as cur:
+            yield cur
+    finally:
+        con.close()
+
+
+# ---------- Embedding / Rerank / LLM ----------
+
+async def embed(texts: str | list[str]) -> list[list[float]]:
+    if isinstance(texts, str):
+        texts = [texts]
+    data = await http_json(
+        CFG["embed_url"],
+        {"model": CFG["embed_model"], "input": texts, "dimensions": CFG["dims"]},
+    )
+    return [p["embedding"] for p in data["data"]]
+
+
+async def rerank(query: str, docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not docs:
+        return []
+    data = await http_json(
+        CFG["rerank_url"],
+        {
+            "model": CFG["rerank_model"],
+            "query": query,
+            "texts": [x["text"] for x in docs],
+        },
+    )
+    for item in data:
+        docs[item["index"]]["rerank_score"] = item["score"]
+    docs.sort(key=lambda x: x.get("rerank_score", -1e9), reverse=True)
+    return docs
+
+
+# ---------- Qdrant Helpers ----------
+
+async def _q_status() -> str:
+    client = get_http_client()
+    resp = await client.get(f"{CFG['qdrant']}/collections/{CFG['collection']}")
+    if resp.status_code == 404:
         return "missing"
+    resp.raise_for_status()
+    return resp.json().get("result", {}).get("status", "unknown")
 
 
-def q_init():
-    st = _q_status()
+async def q_init() -> str:
+    st = await _q_status()
     if st == "missing":
-        http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}",
-                  {"vectors": {"size": CFG["dims"], "distance": "Cosine"}}, method="PUT")
+        await http_json(
+            f"{CFG['qdrant']}/collections/{CFG['collection']}",
+            {"vectors": {"size": CFG["dims"], "distance": "Cosine"}},
+            method="PUT",
+        )
     deadline = time.time() + 30
     while time.time() < deadline:
-        st = _q_status()
+        st = await _q_status()
         if st == "green":
             return "ready"
         if st == "red":
-            raise RuntimeError(f"collection init failed (red)")
-        time.sleep(1)
+            raise RuntimeError("Qdrant collection init failed (red)")
+        await asyncio.sleep(0.5)
     return f"not_ready:{st}"
 
 
-def q_add(text, vector, user_id, kind, source, extra=None):
+async def q_add(
+    text: str,
+    vector: list[float],
+    user_id: str,
+    kind: str,
+    source: str,
+    extra: Optional[dict[str, Any]] = None,
+) -> str:
     pid = str(uuid.uuid4())
-    payload = {"user_id": user_id, "text": text, "kind": kind,
-               "source": source, "created_at": now_iso()}
+    payload = {
+        "user_id": user_id,
+        "text": text,
+        "kind": kind,
+        "source": source,
+        "created_at": now_iso(),
+    }
     if extra:
         payload.update(extra)
-    http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points", {
-        "wait": True,
-        "points": [{"id": pid, "vector": vector, "payload": payload}],
-    }, method="PUT")
+    await http_json(
+        f"{CFG['qdrant']}/collections/{CFG['collection']}/points",
+        {"wait": True, "points": [{"id": pid, "vector": vector, "payload": payload}]},
+        method="PUT",
+    )
     return pid
 
 
-def q_search(vector, limit=20, user_id=None, kind=None):
-    body = {"vector": vector, "limit": limit, "with_payload": True}
+async def q_search(
+    vector: list[float],
+    limit: int = 20,
+    user_id: Optional[str] = None,
+    kind: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    body: dict[str, Any] = {"vector": vector, "limit": limit, "with_payload": True}
     must = []
     if user_id:
         must.append({"key": "user_id", "match": {"value": user_id}})
@@ -186,30 +199,27 @@ def q_search(vector, limit=20, user_id=None, kind=None):
         must.append({"key": "kind", "match": {"value": kind}})
     if must:
         body["filter"] = {"must": must}
-    r = http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points/search", body)
-    return r.get("result", [])
+    res = await http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points/search", body)
+    return res.get("result", [])
 
 
-def q_delete(user_id, kind):
-    http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points/delete", {
-        "filter": {"must": [
-            {"key": "user_id", "match": {"value": user_id}},
-            {"key": "kind", "match": {"value": kind}},
-        ]},
-    })
+async def q_delete(user_id: str, kind: str) -> None:
+    await http_json(
+        f"{CFG['qdrant']}/collections/{CFG['collection']}/points/delete",
+        {
+            "filter": {
+                "must": [
+                    {"key": "user_id", "match": {"value": user_id}},
+                    {"key": "kind", "match": {"value": kind}},
+                ]
+            }
+        },
+    )
 
 
-# ---------- postgres ----------
+# ---------- Postgres Helpers (Single-Cursor Reuse) ----------
 
-def pg_connect():
-    con = psycopg2.connect(**CFG["pg"])
-    con.autocommit = True
-    return con
-
-
-def pg_init():
-    con = pg_connect()
-    cur = con.cursor()
+def _pg_init_cur(cur) -> None:
     cur.execute("""
         CREATE TABLE IF NOT EXISTS user_preferences (
             id SERIAL PRIMARY KEY,
@@ -279,232 +289,395 @@ def pg_init():
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
         )""")
-    con.close()
 
-
-def pg_insert(user_id, kind, content, source, conv_id=None, seq_start=None,
-              seq_end=None, evidence=None, stability="stable", confidence=None):
-    con = pg_connect()
-    cur = con.cursor()
+def _pg_insert_cur(
+    cur,
+    user_id: str,
+    kind: str,
+    content: str,
+    source: str,
+    conv_id=None,
+    seq_start=None,
+    seq_end=None,
+    evidence=None,
+    stability: str = "stable",
+    confidence=None,
+) -> int:
     cur.execute(
         "INSERT INTO user_preferences (user_id, kind, content, source, conversation_id, "
         "turn_seq_start, turn_seq_end, evidence, stability, confidence) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (user_id, kind, content, source, conv_id, seq_start, seq_end, evidence,
-         stability, confidence))
-    con.close()
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (user_id, kind, content, source, conv_id, seq_start, seq_end, evidence, stability, confidence),
+    )
+    return cur.fetchone()[0]
 
 
-def latest_digest(user_id):
-    con = pg_connect()
-    cur = con.cursor()
+def _latest_digest_cur(cur, user_id: str) -> Optional[dict[str, Any]]:
     cur.execute(
         "SELECT content, created_at FROM user_preferences "
-        "WHERE user_id=%s AND kind='digest' ORDER BY created_at DESC LIMIT 1", (user_id,))
+        "WHERE user_id=%s AND kind='digest' ORDER BY created_at DESC LIMIT 1",
+        (user_id,),
+    )
     row = cur.fetchone()
-    con.close()
     return {"content": row[0], "created_at": row[1]} if row else None
 
 
-def observations_since(user_id, limit=100):
-    con = pg_connect()
-    cur = con.cursor()
+def _upsert_digest_cur(cur, user_id: str, content: str) -> int:
+    """Upsert the single digest row for a user.
+
+    UPDATE in place when a digest row already exists so `created_at` (the
+    pending-observation / staleness watermark) is preserved; INSERT only when
+    no digest row is present yet.
+    """
+    cur.execute(
+        "SELECT id FROM user_preferences WHERE user_id=%s AND kind='digest' LIMIT 1",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    if row:
+        cur.execute(
+            "UPDATE user_preferences SET content=%s, source='llm_digest' WHERE id=%s",
+            (content, row[0]),
+        )
+        return row[0]
+    return _pg_insert_cur(cur, user_id, "digest", content, "llm_digest")
+
+
+def _observations_since_cur(cur, user_id: str, limit: int = 100) -> list[dict[str, Any]]:
     cur.execute(
         "SELECT content, created_at FROM user_preferences "
         "WHERE user_id=%s AND kind='observation' AND ("
         "  (SELECT max(created_at) FROM user_preferences WHERE user_id=%s AND kind='digest') IS NULL"
         "  OR created_at > (SELECT max(created_at) FROM user_preferences WHERE user_id=%s AND kind='digest')"
         ") ORDER BY created_at DESC LIMIT %s",
-        (user_id, user_id, user_id, limit))
-    rows = cur.fetchall()
-    con.close()
-    return [{"content": r[0], "created_at": r[1]} for r in rows]
+        (user_id, user_id, user_id, limit),
+    )
+    return [{"content": r[0], "created_at": r[1]} for r in cur.fetchall()]
 
 
-def pending_count(user_id):
-    con = pg_connect()
-    cur = con.cursor()
+def _pending_count_cur(cur, user_id: str) -> int:
     cur.execute(
         "SELECT COUNT(*) FROM user_preferences "
         "WHERE user_id=%s AND kind='observation' AND ("
         "  (SELECT max(created_at) FROM user_preferences WHERE user_id=%s AND kind='digest') IS NULL"
         "  OR created_at > (SELECT max(created_at) FROM user_preferences WHERE user_id=%s AND kind='digest')"
         ")",
-        (user_id, user_id, user_id))
-    n = cur.fetchone()[0]
-    con.close()
-    return n
+        (user_id, user_id, user_id),
+    )
+    return cur.fetchone()[0]
 
 
-def store_observation(text, user_id, source="conversation_insights",
-                      stability="stable", confidence=None, evidence=None,
-                      conv_id=None, seq_start=None, seq_end=None,
-                      no_refresh=False, dedup=True, dedup_threshold=0.92):
-    """Store one fact via add semantics: embed -> dedup check -> Qdrant + PG,
-    auto-digest at trigger. Returns {status: stored|dedup_skip, ...}."""
-    vec = embed(text)[0]
+# ---------- Core Async Operations ----------
+
+async def llm_digest(user_id: str, prev: Optional[dict[str, Any]], obs: list[dict[str, Any]]) -> str:
+    if not obs and not prev:
+        raise RuntimeError("nothing to digest")
+    prev_txt = prev["content"] if prev else "(none)"
+    obs_txt = "\n".join(f"- {o['content']}" for o in obs[:100])
+    for attempt in range(2):
+        resp = await http_json(
+            CFG["llm_url"],
+            {
+                "model": CFG["llm_model"],
+                "messages": [
+                    {"role": "system", "content": DIGEST_SYS},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"PREVIOUS DIGEST:\n{prev_txt}\n\n"
+                            f"RAW OBSERVATIONS ({len(obs)}):\n{obs_txt}\n\n"
+                            "Write the updated digest now."
+                            + ("\nNOTE: keep internal reasoning under 80 tokens." if attempt else "")
+                        ),
+                    },
+                ],
+                "temperature": 0.2,
+                "max_tokens": 1500,
+            },
+        )
+        msg = resp["choices"][0]["message"]
+        text = (msg.get("content") or "").strip()
+        if len(text) >= 20:
+            return text
+        if len((msg.get("reasoning_content") or "").strip()) < 20:
+            raise RuntimeError("digest generation produced no usable output")
+    raise RuntimeError("digest generation produced no usable output after retry")
+
+
+async def _refresh_digest_internal(user_id: str) -> dict[str, Any]:
+    with pg_session() as cur:
+        prev = _latest_digest_cur(cur, user_id)
+        obs = _observations_since_cur(cur, user_id)
+
+    text = await llm_digest(user_id, prev, obs)
+    vec = (await embed(text))[0]
+    await q_delete(user_id, "digest")
+    await q_add(text, vec, user_id, "digest", "llm_digest")
+
+    with pg_session() as cur:
+        pid = _upsert_digest_cur(cur, user_id, text)
+    return {"status": "refreshed", "digest": text, "pg_id": pid}
+
+
+async def async_init() -> dict[str, Any]:
+    with pg_session() as cur:
+        _pg_init_cur(cur)
+    q_status = await q_init()
+    return {"qdrant_collection": q_status, "pg": "ok"}
+
+
+async def async_add(
+    text: str,
+    user: str = "zakk",
+    source: str = "manual",
+    no_refresh: bool = False,
+    stability: str = "stable",
+    confidence: Optional[float] = None,
+    evidence: Optional[str] = None,
+    conv_id: Optional[str] = None,
+    seq_start: Optional[int] = None,
+    seq_end: Optional[int] = None,
+    dedup: bool = False,
+    dedup_threshold: float = 0.92,
+) -> dict[str, Any]:
+    vec = (await embed(text))[0]
+
     if dedup:
-        hits = q_search(vec, limit=1, user_id=user_id, kind="observation")
-        if hits:
-            top = hits[0]
-            if top.get("score", 0) > dedup_threshold:
-                return {"status": "dedup_skip", "score": round(top["score"], 4),
-                        "matched": (top.get("payload") or {}).get("text", "")[:120]}
-    extra = {"stability": stability, "confidence": confidence,
-             "conversation_id": conv_id, "turn_seq_start": seq_start,
-             "turn_seq_end": seq_end, "evidence": evidence}
-    pid = q_add(text, vec, user_id, "observation", source, extra=extra)
-    pg_insert(user_id, "observation", text, source, conv_id=conv_id,
-              seq_start=seq_start, seq_end=seq_end, evidence=evidence,
-              stability=stability, confidence=confidence)
-    out = {"status": "stored", "id": pid, "pending_since_digest": pending_count(user_id)}
-    if not no_refresh and out["pending_since_digest"] >= CFG["auto_refresh_trigger"]:
-        out["digest"] = cmd_digest_make(user_id)
+        hits = await q_search(vec, limit=1, user_id=user, kind="observation")
+        if hits and hits[0].get("score", 0) > dedup_threshold:
+            return {
+                "status": "dedup_skip",
+                "score": round(hits[0]["score"], 4),
+                "matched": (hits[0].get("payload") or {}).get("text", "")[:120],
+            }
+
+    extra = {
+        "stability": stability,
+        "confidence": confidence,
+        "conversation_id": conv_id,
+        "turn_seq_start": seq_start,
+        "turn_seq_end": seq_end,
+        "evidence": evidence,
+    }
+    pid = await q_add(text, vec, user, "observation", source, extra=extra)
+
+    with pg_session() as cur:
+        pg_id = _pg_insert_cur(
+            cur,
+            user,
+            "observation",
+            text,
+            source,
+            conv_id=conv_id,
+            seq_start=seq_start,
+            seq_end=seq_end,
+            evidence=evidence,
+            stability=stability,
+            confidence=confidence,
+        )
+        pending = _pending_count_cur(cur, user)
+
+    out: dict[str, Any] = {
+        "status": "stored",
+        "id": pid,
+        "pg_id": pg_id,
+        "pending_since_digest": pending,
+    }
+    if not no_refresh and pending >= CFG["auto_refresh_trigger"]:
+        out["digest"] = await _refresh_digest_internal(user)
     return out
 
 
-# ---------- commands ----------
+async def async_recall(
+    query: str,
+    user: str = "zakk",
+    top_k: int = 5,
+    candidates: int = 20,
+) -> dict[str, Any]:
+    qv = (await embed(query))[0]
+    cands = await q_search(qv, limit=candidates, user_id=user)
+    docs = [
+        {
+            "text": p["payload"].get("text", ""),
+            "kind": p["payload"].get("kind", ""),
+            "created_at": p["payload"].get("created_at"),
+            "stability": p["payload"].get("stability"),
+            "confidence": p["payload"].get("confidence"),
+            "conversation_id": p["payload"].get("conversation_id"),
+            "evidence": p["payload"].get("evidence"),
+        }
+        for p in cands
+    ]
+    docs = (await rerank(query, docs))[:top_k]
 
-def cmd_init(_args):
-    pg_init()
-    out = {"qdrant_collection": q_init(), "pg": "ok"}
-    print(json.dumps(out))
+    with pg_session() as cur:
+        prev = _latest_digest_cur(cur, user)
 
-
-def cmd_add(args):
-    user = args.user
-    vec = embed(args.text)[0]
-    pid = q_add(args.text, vec, user, "observation", args.source)
-    pg_insert(user, "observation", args.text, args.source)
-    pending = pending_count(user)
-    out = {"status": "stored", "id": pid, "pending_since_digest": pending}
-    if not args.no_refresh and pending >= CFG["auto_refresh_trigger"]:
-        out["digest"] = cmd_digest_make(user)
-    print(json.dumps(out, default=str))
-
-
-def cmd_digest(args):
-    user = args.user
-    if not args.force:
-        prev = latest_digest(user)
-        pending = pending_count(user)
-        if prev and pending < CFG["auto_refresh_trigger"]:
-            print(json.dumps({"status": "skipped", "reason": "below trigger",
-                              "pending": pending, "trigger": CFG["auto_refresh_trigger"]}))
-            return
-    print(json.dumps(cmd_digest_make(user), default=str))
-
-
-def cmd_digest_make(user):
-    text = llm_digest(user)
-    q_delete(user, "digest")
-    q_add(text, embed(text)[0], user, "digest", "llm_digest")
-    pg_insert(user, "digest", text, "llm_digest")
-    return {"status": "refreshed", "digest": text}
-
-
-def cmd_recall(args):
-    user = args.user
-    qv = embed(args.query)[0]
-    cands = q_search(qv, limit=args.candidates, user_id=user)
-    docs = [{
-        "text": p["payload"].get("text", ""),
-        "kind": p["payload"].get("kind", ""),
-        "created_at": p["payload"].get("created_at"),
-        "stability": p["payload"].get("stability"),
-        "confidence": p["payload"].get("confidence"),
-        "conversation_id": p["payload"].get("conversation_id"),
-        "evidence": p["payload"].get("evidence"),
-    } for p in cands]
-    docs = rerank(args.query, docs)[: args.top_k]
-    prev = latest_digest(user)
     stale = True
     if prev:
         dt = prev["created_at"]
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         stale = (datetime.now(timezone.utc) - dt).days >= CFG["digest_stale_days"]
-    out = {
-        "query": args.query,
-        "results": [{"text": d["text"], "kind": d["kind"],
-                     "rerank_score": d.get("rerank_score"),
-                     "created_at": d.get("created_at"),
-                     "stability": d.get("stability"),
-                     "confidence": d.get("confidence"),
-                     "conversation_id": d.get("conversation_id"),
-                     "evidence": d.get("evidence")} for d in docs],
+
+    out: dict[str, Any] = {
+        "query": query,
+        "results": [
+            {
+                "text": d["text"],
+                "kind": d["kind"],
+                "rerank_score": d.get("rerank_score"),
+                "created_at": d.get("created_at"),
+                "stability": d.get("stability"),
+                "confidence": d.get("confidence"),
+                "conversation_id": d.get("conversation_id"),
+                "evidence": d.get("evidence"),
+            }
+            for d in docs
+        ],
         "digest_stale": stale,
     }
     if prev and not stale:
         out["digest"] = prev["content"]
-    print(json.dumps(out, default=str))
+    return out
 
 
-def cmd_list(args):
-    con = pg_connect()
-    cur = con.cursor()
-    sel = ("SELECT kind, content, source, created_at, stability, confidence, "
-           "conversation_id, evidence FROM user_preferences")
-    if args.kind:
-        cur.execute(sel + " WHERE user_id=%s AND kind=%s ORDER BY created_at DESC LIMIT %s",
-                    (args.user, args.kind, args.limit))
-    else:
-        cur.execute(sel + " WHERE user_id=%s ORDER BY created_at DESC LIMIT %s",
-                    (args.user, args.limit))
-    rows = cur.fetchall()
-    con.close()
-    print(json.dumps([{"kind": r[0], "content": r[1], "source": r[2],
-                       "created_at": str(r[3]), "stability": r[4],
-                       "confidence": r[5], "conversation_id": r[6],
-                       "evidence": (r[7][:120] + "…") if r[7] and len(r[7]) > 120 else r[7]}
-                      for r in rows], default=str))
+async def async_digest(user: str = "zakk", force: bool = False) -> dict[str, Any]:
+    if not force:
+        with pg_session() as cur:
+            prev = _latest_digest_cur(cur, user)
+            pending = _pending_count_cur(cur, user)
+            if prev and pending < CFG["auto_refresh_trigger"]:
+                return {
+                    "status": "skipped",
+                    "reason": "below trigger",
+                    "pending": pending,
+                    "trigger": CFG["auto_refresh_trigger"],
+                }
+    return await _refresh_digest_internal(user)
 
 
-def cmd_stats(args):
-    con = pg_connect()
-    cur = con.cursor()
-    cur.execute(
-        "SELECT kind, COUNT(*) FROM user_preferences WHERE user_id=%s GROUP BY kind", (args.user,))
-    counts = {r[0]: r[1] for r in cur.fetchall()}
-    prev = latest_digest(args.user)
-    con.close()
-    out = {
-        "user": args.user,
+async def async_list(
+    user: str = "zakk",
+    kind: Optional[str] = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    with pg_session() as cur:
+        sel = (
+            "SELECT id, kind, content, source, created_at, stability, confidence, "
+            "conversation_id, evidence FROM user_preferences"
+        )
+        if kind:
+            cur.execute(
+                sel + " WHERE user_id=%s AND kind=%s ORDER BY created_at DESC LIMIT %s",
+                (user, kind, limit),
+            )
+        else:
+            cur.execute(
+                sel + " WHERE user_id=%s ORDER BY created_at DESC LIMIT %s",
+                (user, limit),
+            )
+        rows = cur.fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "kind": r[1],
+            "content": r[2],
+            "source": r[3],
+            "created_at": str(r[4]),
+            "stability": r[5],
+            "confidence": r[6],
+            "conversation_id": r[7],
+            "evidence": (r[8][:120] + "…") if r[8] and len(r[8]) > 120 else r[8],
+        }
+        for r in rows
+    ]
+
+
+async def async_stats(user: str = "zakk") -> dict[str, Any]:
+    with pg_session() as cur:
+        cur.execute(
+            "SELECT kind, COUNT(*) FROM user_preferences WHERE user_id=%s GROUP BY kind",
+            (user,),
+        )
+        counts = {r[0]: r[1] for r in cur.fetchall()}
+        prev = _latest_digest_cur(cur, user)
+        pending = counts.get("observation", 0) if not prev else _pending_count_cur(cur, user)
+
+    return {
+        "user": user,
         "counts": counts,
-        "pending_since_digest": counts.get("observation", 0) if not prev else pending_count(args.user),
+        "pending_since_digest": pending,
         "last_digest": None if not prev else str(prev["created_at"]),
     }
-    print(json.dumps(out, default=str))
 
+async def async_promote(pg_id: int) -> dict[str, Any]:
+    with pg_session() as cur:
+        cur.execute(
+            "SELECT content, user_id FROM user_preferences WHERE id=%s AND kind='observation'",
+            (pg_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return {"error": f"no observation with pg id {pg_id}"}
+        content, user_id = row
+        cur.execute(
+            "UPDATE user_preferences SET stability='stable', confidence=1.0 WHERE id=%s",
+            (pg_id,),
+        )
 
-def cmd_promote(args):
-    con = pg_connect()
-    cur = con.cursor()
-    cur.execute("SELECT content, user_id FROM user_preferences "
-                "WHERE id=%s AND kind='observation'", (args.pg_id,))
-    row = cur.fetchone()
-    if row is None:
-        con.close()
-        print(json.dumps({"error": f"no observation with pg id {args.pg_id}"}))
-        return
-    content, user_id = row
-    cur.execute("UPDATE user_preferences SET stability='stable', confidence=1.0 "
-                "WHERE id=%s", (args.pg_id,))
-    con.close()
-    pid = None
-    scroll = http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points?limit=200&with_payload=true")
-    for p in scroll.get("result", {}).get("points", []):
-        pl = p.get("payload") or {}
-        if pl.get("text") == content and pl.get("user_id") == user_id:
-            pid = p["id"]
-            break
+    # Filtered Qdrant scroll instead of scanning 200 arbitrary points
+    scroll = await http_json(
+        f"{CFG['qdrant']}/collections/{CFG['collection']}/points/scroll",
+        {
+            "limit": 5,
+            "with_payload": False,
+            "filter": {
+                "must": [
+                    {"key": "user_id", "match": {"value": user_id}},
+                    {"key": "kind", "match": {"value": "observation"}},
+                    {"key": "text", "match": {"value": content}},
+                ]
+            },
+        },
+    )
+    points = scroll.get("result", {}).get("points", [])
+    pid = points[0]["id"] if points else None
+
     if pid:
-        http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points/set-payload",
-                  {"points": [{"id": pid, "payload": {"stability": "stable", "confidence": 1.0}}]})
-    print(json.dumps({"status": "promoted", "pg_id": args.pg_id, "qdrant_point": pid}))
+        await http_json(
+            f"{CFG['qdrant']}/collections/{CFG['collection']}/points/payload",
+            {"points": [pid], "payload": {"stability": "stable", "confidence": 1.0}},
+        )
+
+    return {"status": "promoted", "pg_id": pg_id, "qdrant_point": pid}
 
 
-def main():
+# ---------- CLI Entrypoint ----------
+
+async def _run_cli(args) -> Any:
+    try:
+        if args.cmd == "init":
+            return await async_init()
+        if args.cmd == "add":
+            return await async_add(args.text, user=args.user, source=args.source, no_refresh=args.no_refresh)
+        if args.cmd == "recall":
+            return await async_recall(args.query, user=args.user, top_k=args.top_k, candidates=args.candidates)
+        if args.cmd == "digest":
+            return await async_digest(user=args.user, force=args.force)
+        if args.cmd == "list":
+            return await async_list(user=args.user, kind=args.kind, limit=args.limit)
+        if args.cmd == "stats":
+            return await async_stats(user=args.user)
+        if args.cmd == "promote":
+            return await async_promote(pg_id=args.pg_id)
+    finally:
+        if _HTTP_CLIENT and not _HTTP_CLIENT.is_closed:
+            await _HTTP_CLIENT.aclose()
+
+
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -538,11 +711,9 @@ def main():
     p.add_argument("--pg-id", type=int, required=True)
 
     args = ap.parse_args()
-    handlers = {"init": cmd_init, "add": cmd_add, "recall": cmd_recall,
-                "digest": cmd_digest, "list": cmd_list, "stats": cmd_stats,
-                "promote": cmd_promote}
     try:
-        handlers[args.cmd](args)
+        result = asyncio.run(_run_cli(args))
+        print(json.dumps(result, default=str))
     except Exception as e:
         print(json.dumps({"error": f"{type(e).__name__}: {e}"}))
         sys.exit(1)

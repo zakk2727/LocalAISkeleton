@@ -15,9 +15,10 @@ Subcommands:
 Ops: per-session failure isolation, agent_task_ledger entry per run,
 checkpoint update per run, log -> /ai-platform/logs/conversation_insights.log.
 """
+import argparse
+import asyncio
 import json
 import os
-import subprocess
 import sys
 from datetime import datetime, timezone
 
@@ -30,6 +31,8 @@ CFG = {
     "chunk_chars": 12000,
     "dedup_threshold": 0.92,
     "max_facts_per_session": 10,
+    "log_file": "/ai-platform/logs/conversation_insights.log",
+    "checkpoint": "/ai-platform/workspace/_checkpoint.json",
 }
 
 MS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_store.py")
@@ -61,7 +64,6 @@ OUTPUT (strict JSON, no markdown, no commentary):
 {"facts": [{"text": "...", "stability": "stable"|"transient", "confidence": 0.0, "evidence": "...", "turn_seq_start": 0, "turn_seq_end": 0}]}
 At most 10 facts per transcript. If nothing qualifies, output {"facts": []}."""
 
-
 def log(msg):
     line = f"{datetime.now(timezone.utc).isoformat()} {msg}"
     print(line)
@@ -74,25 +76,25 @@ def log(msg):
 
 
 def ledger_start(task, notes=""):
-    con = ms.pg_connect()
-    cur = con.cursor()
-    cur.execute("INSERT INTO agent_task_ledger (task, status, notes) VALUES (%s,'running',%s) RETURNING id",
-                (task, notes))
-    lid = cur.fetchone()[0]
-    con.close()
-    return lid
+    with ms.pg_session() as cur:
+        cur.execute(
+            "INSERT INTO agent_task_ledger (task, status, notes) VALUES (%s,'running',%s) RETURNING id",
+            (task, notes),
+        )
+        return cur.fetchone()[0]
 
 
 def ledger_update(lid, status, notes):
-    con = ms.pg_connect()
-    cur = con.cursor()
-    cur.execute("UPDATE agent_task_ledger SET status=%s, notes=%s, updated_at=now() WHERE id=%s",
-                (status, notes, lid))
-    con.close()
+    with ms.pg_session() as cur:
+        cur.execute(
+            "UPDATE agent_task_ledger SET status=%s, notes=%s, updated_at=now() WHERE id=%s",
+            (status, notes, lid),
+        )
 
 
 def update_checkpoint(summary):
     path = CFG["checkpoint"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         with open(path) as f:
             cp = json.load(f)
@@ -110,24 +112,35 @@ def update_checkpoint(summary):
 
 # ---------- transcript ----------
 
-def list_sessions():
-    con = ms.pg_connect()
-    cur = con.cursor()
-    cur.execute("SELECT session_id, name, user_id, started_at FROM conversations "
-                "ORDER BY started_at")
-    rows = cur.fetchall()
-    con.close()
-    return rows
+def list_sessions(only_unextracted: bool = True):
+    with ms.pg_session() as cur:
+        if only_unextracted:
+            cur.execute(
+                """SELECT c.session_id, c.name, c.user_id, c.started_at
+                   FROM conversations c
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM user_preferences up
+                       WHERE up.conversation_id = c.session_id
+                         AND up.source = 'conversation_insights'
+                   )
+                   ORDER BY c.started_at"""
+            )
+        else:
+            cur.execute(
+                "SELECT session_id, name, user_id, started_at FROM conversations ORDER BY started_at"
+            )
+        return cur.fetchall()
+
 
 
 def resolve_session(prefix):
-    con = ms.pg_connect()
-    cur = con.cursor()
-    cur.execute("SELECT session_id FROM conversations WHERE session_id = %s OR session_id LIKE %s",
-                (prefix, prefix + "%"))
-    row = cur.fetchone()
-    con.close()
-    return row[0] if row else None
+    with ms.pg_session() as cur:
+        cur.execute(
+            "SELECT session_id FROM conversations WHERE session_id = %s OR session_id LIKE %s",
+            (prefix, prefix + "%"),
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
 
 
 def _jloads(v):
@@ -141,23 +154,28 @@ def _jloads(v):
 
 def build_transcript(session_id):
     """Return (meta, [(seq_min, seq_max, chunk_text), ...])."""
-    con = ms.pg_connect()
-    cur = con.cursor()
-    cur.execute("SELECT session_id FROM conversations WHERE session_id = %s OR session_id LIKE %s",
-                (session_id, session_id + "%"))
-    srow = cur.fetchone()
-    if not srow:
-        con.close()
-        return None, []
-    session_id = srow[0]
-    cur.execute("SELECT name, started_at FROM conversations WHERE session_id=%s", (session_id,))
-    mrow = cur.fetchone()
-    cur.execute("""SELECT seq, role, content, tool_calls, tool_call_id, attachments
-                   FROM conversation_turns WHERE session_id=%s ORDER BY seq""", (session_id,))
-    rows = cur.fetchall()
-    con.close()
-    meta = {"name": (mrow[0] if mrow else "?"),
-            "started_at": str(mrow[1]) if mrow and mrow[1] else "?"}
+    with ms.pg_session() as cur:
+        cur.execute(
+            "SELECT session_id FROM conversations WHERE session_id = %s OR session_id LIKE %s",
+            (session_id, session_id + "%"),
+        )
+        srow = cur.fetchone()
+        if not srow:
+            return None, []
+        session_id = srow[0]
+        cur.execute("SELECT name, started_at FROM conversations WHERE session_id=%s", (session_id,))
+        mrow = cur.fetchone()
+        cur.execute(
+            """SELECT seq, role, content, tool_calls, tool_call_id, attachments
+               FROM conversation_turns WHERE session_id=%s ORDER BY seq""",
+            (session_id,),
+        )
+        rows = cur.fetchall()
+
+    meta = {
+        "name": (mrow[0] if mrow else "?"),
+        "started_at": str(mrow[1]) if mrow and mrow[1] else "?",
+    }
     segs = []
     for seq, role, content, tool_calls, tcall_id, atts in rows:
         if role == "system":
@@ -182,6 +200,7 @@ def build_transcript(session_id):
             for a in atts_list:
                 line += f" (attachment: {a.get('type')} {a.get('name')} {a.get('size')}B)"
         segs.append((seq, line))
+
     chunks, cur_chunk, cur_len, cur_min, cur_max = [], [], 0, None, None
     for seq, line in segs:
         if cur_chunk and cur_len + len(line) > CFG["chunk_chars"]:
@@ -199,18 +218,25 @@ def build_transcript(session_id):
 
 # ---------- LLM extraction ----------
 
-def llm_extract(session_id, meta, idx, n_chunks, smin, smax, transcript):
-    user = (f"Session: {meta['name']} (started {meta['started_at']}; session {session_id[:8]})\n"
-            f"Chunk {idx}/{n_chunks} of the transcript (turns seq {smin}..{smax}):\n\n"
-            f"{transcript}\n\n"
-            "Extract now. Keep internal reasoning under 250 tokens, then output the JSON object only.")
-    return ms.http_json(ms.CFG["llm_url"], {
-        "model": CFG["llm_model"],
-        "messages": [{"role": "system", "content": EXTRACT_SYS},
-                     {"role": "user", "content": user}],
-        "temperature": 0.1,
-        "max_tokens": CFG["max_tokens"],
-    })
+async def llm_extract(session_id, meta, idx, n_chunks, smin, smax, transcript):
+    user = (
+        f"Session: {meta['name']} (started {meta['started_at']}; session {session_id[:8]})\n"
+        f"Chunk {idx}/{n_chunks} of the transcript (turns seq {smin}..{smax}):\n\n"
+        f"{transcript}\n\n"
+        "Extract now. Keep internal reasoning under 250 tokens, then output the JSON object only."
+    )
+    return await ms.http_json(
+        ms.CFG["llm_url"],
+        {
+            "model": CFG["llm_model"],
+            "messages": [
+                {"role": "system", "content": EXTRACT_SYS},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0.1,
+            "max_tokens": CFG["max_tokens"],
+        },
+    )
 
 
 def parse_facts(resp):
@@ -230,7 +256,7 @@ def parse_facts(resp):
             i, j = t.find("{"), t.rfind("}")
             if i != -1 and j > i:
                 try:
-                    obj = json.loads(t[i:j + 1])
+                    obj = json.loads(t[i : j + 1])
                 except ValueError:
                     obj = None
         if isinstance(obj, dict) and isinstance(obj.get("facts"), list):
@@ -272,60 +298,87 @@ def validate_fact(f, smin, smax):
         s2 = s1
     if s2 < s1:
         s1, s2 = s2, s1
-    return {"text": text, "stability": stab, "confidence": conf, "evidence": ev,
-            "turn_seq_start": s1, "turn_seq_end": s2}
-
+    return {
+        "text": text,
+        "stability": stab,
+        "confidence": conf,
+        "evidence": ev,
+        "turn_seq_start": s1,
+        "turn_seq_end": s2,
+    }
 
 # ---------- per-session extraction ----------
 
-def extract_session(session_id, user, no_refresh, dry_run):
+async def extract_session(session_id, user, no_refresh, dry_run):
     meta, chunks = build_transcript(session_id)
     if not chunks:
-        return {"session": session_id[:8], "error": "no transcript",
-                "stored": 0, "skipped": 0, "candidates": []}
+        return {
+            "session": session_id[:8],
+            "error": "no transcript",
+            "stored": 0,
+            "skipped": 0,
+            "candidates": [],
+        }
+
     candidates = []
     for idx, (smin, smax, transcript) in enumerate(chunks):
-        # Single retry per chunk: a truncated or unparseable reasoning-model
-        # response must not silently zero out the chunk.
         chunk_facts = []
         for attempt in range(2):
-            resp = llm_extract(session_id, meta, idx + 1, len(chunks), smin, smax, transcript)
-            chunk_facts = [v for f in parse_facts(resp)
-                           if (v := validate_fact(f, smin, smax))]
+            resp = await llm_extract(session_id, meta, idx + 1, len(chunks), smin, smax, transcript)
+            chunk_facts = [
+                v for f in parse_facts(resp) if (v := validate_fact(f, smin, smax))
+            ]
             if chunk_facts:
                 break
         candidates.extend(chunk_facts)
+
     seen, uniq = set(), []
     for f in candidates:
         k = f["text"].strip().lower()
         if k and k not in seen:
             seen.add(k)
             uniq.append(f)
+
     if len(uniq) > CFG["max_facts_per_session"]:
         uniq.sort(key=lambda x: (x["stability"] != "stable", -x["confidence"]))
-        uniq = uniq[:CFG["max_facts_per_session"]]
+        uniq = uniq[: CFG["max_facts_per_session"]]
+
     stored, skipped = [], []
     for f in uniq:
         if dry_run:
             skipped.append({"text": f["text"], "score": None})
             continue
-        r = ms.store_observation(
-            f["text"], user, source="conversation_insights",
-            stability=f["stability"], confidence=round(f["confidence"], 2),
-            evidence=f["evidence"], conv_id=session_id,
-            seq_start=f["turn_seq_start"], seq_end=f["turn_seq_end"],
-            no_refresh=no_refresh)
+        r = await ms.async_add(
+            text=f["text"],
+            user=user,
+            source="conversation_insights",
+            no_refresh=no_refresh,
+            stability=f["stability"],
+            confidence=round(f["confidence"], 2),
+            evidence=f["evidence"],
+            conv_id=session_id,
+            seq_start=f["turn_seq_start"],
+            seq_end=f["turn_seq_end"],
+            dedup=True,
+            dedup_threshold=CFG["dedup_threshold"],
+        )
         if r["status"] == "dedup_skip":
             skipped.append({"text": f["text"], "score": r["score"]})
         else:
             stored.append(f)
-    return {"session": session_id[:8], "chunks": len(chunks),
-            "candidates": len(uniq), "stored": stored, "skipped": skipped,
-            "dry_run": dry_run}
+
+    return {
+        "session": session_id[:8],
+        "chunks": len(chunks),
+        "candidates": len(uniq),
+        "stored": stored,
+        "skipped": skipped,
+        "dry_run": dry_run,
+    }
 
 
-def cmd_extract(args):
-    sessions = list_sessions()
+async def cmd_extract(args):
+    sessions = list_sessions(only_unextracted=not bool(args.session))
     if args.session:
         full = resolve_session(args.session)
         if not full:
@@ -335,24 +388,29 @@ def cmd_extract(args):
         if not sessions:
             print(json.dumps({"error": f"no session matching {args.session}"}))
             return
+
     task = "conversation_insights.extract"
     lid = ledger_start(task, f"sessions={len(sessions)} dry_run={args.dry_run}")
     results, errors = [], []
     total_stored = total_skipped = total_cand = 0
+
     for sid, name, uid, started in sessions:
         user = args.user or uid or "zakk"
         try:
-            r = extract_session(sid, user, args.no_refresh, args.dry_run)
+            r = await extract_session(sid, user, args.no_refresh, args.dry_run)
             results.append(r)
             total_stored += len(r["stored"])
             total_skipped += len(r["skipped"])
             total_cand += r["candidates"]
-            log(f"extract {sid[:8]}: candidates={r['candidates']} stored={len(r['stored'])} "
-                f"dedup_skips={len(r['skipped'])} chunks={r['chunks']}")
+            log(
+                f"extract {sid[:8]}: candidates={r['candidates']} stored={len(r['stored'])} "
+                f"dedup_skips={len(r['skipped'])} chunks={r['chunks']}"
+            )
         except Exception as e:
             results.append({"session": sid[:8], "error": f"{type(e).__name__}: {e}"})
             errors.append(f"{sid[:8]}: {type(e).__name__}: {e}")
             log(f"extract {sid[:8]}: ERROR {type(e).__name__}: {e}")
+
     status = "done" if not errors else "partial"
     summary = {
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -366,95 +424,124 @@ def cmd_extract(args):
         "no_refresh": args.no_refresh,
         "last_action": None,
     }
-    ledger_update(lid, status,
-                 f"candidates={total_cand} stored={total_stored} skips={total_skipped} "
-                 f"errors={len(errors)}")
+    ledger_update(
+        lid,
+        status,
+        f"candidates={total_cand} stored={total_stored} skips={total_skipped} errors={len(errors)}",
+    )
     update_checkpoint(summary)
-    print(json.dumps({"status": status, "results": results, **summary},
-                     ensure_ascii=False, default=str))
+    print(json.dumps({"status": status, "results": results, **summary}, ensure_ascii=False, default=str))
 
 
-def cmd_e2e(args):
+async def cmd_e2e(args):
     sid = resolve_session(args.session)
     if not sid:
         print(json.dumps({"status": "fail", "error": f"no session {args.session}"}))
         return 1
+
     ledger_id = ledger_start("conversation_insights.e2e", f"session={sid[:8]}")
     out = {"session": sid[:8], "checks": {}}
+
     try:
-        run1 = extract_session(sid, "zakk", True, False)
+        run1 = await extract_session(sid, "zakk", True, False)
         facts1 = run1["stored"]
         out["checks"]["run1_stored_ge_1"] = len(facts1) >= 1
         out["run1_stored"] = [f["text"] for f in facts1]
 
-        con = ms.pg_connect()
-        cur = con.cursor()
-        cur.execute("SELECT content, stability, confidence, conversation_id, evidence "
-                    "FROM user_preferences WHERE conversation_id=%s AND source='conversation_insights'",
-                    (sid,))
-        rows = cur.fetchall()
-        con.close()
-        ok_rows = (len(rows) >= len(facts1)
-                  and all(r[1] in ("stable", "transient") and r[2] is not None
-                          and r[3] == sid and r[4] for r in rows))
+        with ms.pg_session() as cur:
+            cur.execute(
+                "SELECT content, stability, confidence, conversation_id, evidence "
+                "FROM user_preferences WHERE conversation_id=%s AND source='conversation_insights'",
+                (sid,),
+            )
+            rows = cur.fetchall()
+
+        ok_rows = len(rows) >= len(facts1) and all(
+            r[1] in ("stable", "transient") and r[2] is not None and r[3] == sid and r[4]
+            for r in rows
+        )
         out["checks"]["pg_rows_linked_with_stability_confidence_evidence"] = ok_rows
 
         recall_ok = True
         for f in facts1[:2]:
-            p = subprocess.run([sys.executable, MS_PATH, "recall", f["text"], "--top-k", "3"],
-                               capture_output=True, text=True, timeout=180)
-            data = json.loads(p.stdout)
+            data = await ms.async_recall(f["text"], user="zakk", top_k=3)
             texts = [r["text"] for r in data["results"]]
-            recall_ok = recall_ok and f["text"] in texts[:2] and all(
-                "stability" in r and "confidence" in r for r in data["results"])
+            recall_ok = (
+                recall_ok
+                and f["text"] in texts[:2]
+                and all("stability" in r and "confidence" in r for r in data["results"])
+            )
         out["checks"]["recall_returns_fact_top2_with_stability_confidence"] = recall_ok
 
-        run2 = extract_session(sid, "zakk", True, False)
+        run2 = await extract_session(sid, "zakk", True, False)
         leaked = []
+        fact1_texts = {x["text"] for x in facts1}
         for f in run2["stored"]:
-            vec = ms.embed(f["text"])[0]
-            hits = ms.q_search(vec, limit=5, user_id="zakk", kind="observation")
+            vec = (await ms.embed(f["text"]))[0]
+            hits = await ms.q_search(vec, limit=5, user_id="zakk", kind="observation")
             for h in hits:
-                if h["payload"].get("text") in [x["text"] for x in facts1] \
-                        and h["score"] > CFG["dedup_threshold"]:
+                if (
+                    h["payload"].get("text") in fact1_texts
+                    and h["score"] > CFG["dedup_threshold"]
+                ):
                     leaked.append(f["text"])
                     break
+
         out["run2_stored"] = len(run2["stored"])
         out["run2_dedup_skips"] = len(run2["skipped"])
         out["leaked_duplicates"] = leaked
         out["checks"]["no_duplicate_leak_on_rerun"] = not leaked
         out["checks"]["rerun_dedup_skips"] = len(run2["skipped"]) >= 1 or not run2["stored"]
+
         ok = all(out["checks"].values())
         out["status"] = "pass" if ok and out["checks"]["run1_stored_ge_1"] else "fail"
-        ledger_update(ledger_id, out["status"],
-                      f"stored={len(facts1)} skips={len(run2['skipped'])} leaked={len(leaked)}")
+        ledger_update(
+            ledger_id,
+            out["status"],
+            f"stored={len(facts1)} skips={len(run2['skipped'])} leaked={len(leaked)}",
+        )
     except Exception as e:
         out["status"] = "fail"
         out["error"] = f"{type(e).__name__}: {e}"
         ledger_update(ledger_id, "failed", out["error"])
-    update_checkpoint({"ts": datetime.now(timezone.utc).isoformat(),
-                       "extraction_result": {"mode": "e2e", "session": sid[:8],
-                                             "status": out["status"]}})
+
+    update_checkpoint(
+        {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "extraction_result": {"mode": "e2e", "session": sid[:8], "status": out["status"]},
+        }
+    )
     print(json.dumps(out, ensure_ascii=False, default=str))
     return 0 if out["status"] == "pass" else 1
 
 
+async def _async_main(args):
+    try:
+        if args.cmd == "extract":
+            await cmd_extract(args)
+            return 0
+        elif args.cmd == "e2e":
+            return await cmd_e2e(args)
+    finally:
+        if getattr(ms, "_HTTP_CLIENT", None) and not ms._HTTP_CLIENT.is_closed:
+            await ms._HTTP_CLIENT.aclose()
+
+
 def main():
-    import argparse
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
+
     p = sub.add_parser("extract")
     p.add_argument("--session", default=None)
     p.add_argument("--user", default=None)
     p.add_argument("--no-refresh", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+
     p = sub.add_parser("e2e")
     p.add_argument("--session", default="608e1b0d")
+
     args = ap.parse_args()
-    if args.cmd == "extract":
-        cmd_extract(args)
-    elif args.cmd == "e2e":
-        sys.exit(cmd_e2e(args))
+    sys.exit(asyncio.run(_async_main(args)))
 
 
 if __name__ == "__main__":
