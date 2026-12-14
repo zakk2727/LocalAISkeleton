@@ -121,13 +121,16 @@ public class AriaWebSocketClient : MonoBehaviour
 
     public async void SendRawJson(string json)
     {
-        if (_ws != null && _ws.State == NativeWebSocket.WebSocketState.Open)
+        if (_ws == null)
         {
-            await _ws.SendText(json);
+            Debug.LogWarning("[ARIA] SendRawJson dropped: _ws is null (check for duplicate ARIAWebSocketClient in scene).");
+            return;
         }
-        else
+        if (_ws.State != NativeWebSocket.WebSocketState.Open)
         {
-            Debug.LogWarning("[ARIA] Cannot send JSON: WebSocket is not open.");
+            Debug.LogWarning($"[ARIA] SendRawJson dropped: _ws.State is {_ws.State}");
+            return;
         }
+        await _ws.SendText(json);
     }
 }

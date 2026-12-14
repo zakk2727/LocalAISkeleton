@@ -162,6 +162,12 @@ namespace ARIA.HUD
             bool hasAttachment = attachmentUploader != null && attachmentUploader.HasPendingAttachment;
             if (string.IsNullOrWhiteSpace(text) && !hasAttachment) return;
 
+            if (wsClient == null)
+            {
+                Debug.LogError("[ARIA] SubmitPrompt failed: wsClient reference is null!");
+                return;
+            }
+
             string promptToSend = string.IsNullOrWhiteSpace(text) ? "" : text.Trim();
             string displayText = promptToSend;
             string imageDataUrl = "";
@@ -213,6 +219,7 @@ namespace ARIA.HUD
 
             string payload = JsonUtility.ToJson(new OutgoingPromptPayload
             {
+                type = "user_message",
                 session_id = ActiveSessionId,
                 prompt = promptToSend,
                 model_name = SelectedModelName,
@@ -222,6 +229,7 @@ namespace ARIA.HUD
             });
 
             if (wsClient != null)
+                Debug.Log($"[ARIA Outgoing] {payload}");
                 wsClient.SendRawJson(payload);
 
             _awaitingClarification = false;
@@ -546,6 +554,10 @@ namespace ARIA.HUD
                                 {
                                     sb.AppendLine($"<color=#F5D6A8>{SanitizeForTmp(Truncate(ev.payload, 320))}</color>\n");
                                 }
+                                if (!string.IsNullOrEmpty(ev.summary))
+                                {
+                                    sb.AppendLine($"<color=#F5D6A8>{SanitizeForTmp(Truncate(ev.summary, 320))}</color>\n");
+                                }
                             }
                             subAgentTraceBody.text = sb.ToString();
                         }
@@ -657,6 +669,13 @@ namespace ARIA.HUD
                                 _activeTurnBlock.contentText.text = SanitizeForTmp(t.content);
                             }
                             _activeTurnBlock = null;
+                        }
+                        else if (t.role == "tool" && _activeTurnBlock != null)
+                        {
+                            _activeTurnBlock.toolsBuffer.AppendLine(
+                                "<color=#A86420>[RESULT]</color> " + Truncate(t.content, 240)
+                            );
+                            _activeTurnBlock.toolsBodyText.text = SanitizeForTmp(_activeTurnBlock.toolsBuffer.ToString());
                         }
                     }
                 }
@@ -991,7 +1010,8 @@ namespace ARIA.HUD
                 .Replace("\u2022", "-")      // •
                 .Replace("\u2014", "--")     // —
                 .Replace("\u2013", "-")      // –
-                .Replace("\u2026", "...");   // …
+                .Replace("\u2026", "...")    // …
+                .Replace("\u2208", "");   //
 
             cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"\*\*(.+?)\*\*", "<b>$1</b>");
             return cleaned;
@@ -1041,7 +1061,7 @@ namespace ARIA.HUD
             }));
         }
 
-        [Serializable] private class OutgoingPromptPayload { public string session_id; public string prompt; public string model_name; public string image_url; public string file_path; public string file_name; }
+        [Serializable] private class OutgoingPromptPayload { public string type; public string session_id; public string prompt; public string model_name; public string image_url; public string file_path; public string file_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
         [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string name; public string result; public string message; public int sample_rate; public string data; }
@@ -1059,7 +1079,7 @@ namespace ARIA.HUD
         [Serializable] public class SubAgentUpdateEvent { public string type; public long timestamp_ms; public string session_id; public string task_id; public string parent_task_id; public int spawn_turn_id; public string agent_role; public string model_name; public string status; public int progress_pct; public string current_step; public string active_tool; public string objective; public string result_summary; public string artifact_path; public int tokens_used; public long elapsed_ms; public bool IsTerminal => status == "completed" || status == "failed" || status == "cancelled"; }
         [Serializable] public class SubAgentSyncEvent { public string type; public string session_id; public List<SubAgentUpdateEvent> workers = new List<SubAgentUpdateEvent>(); }
         [Serializable] public class SubAgentHydrationResponse { public string session_id; public List<SubAgentUpdateEvent> workers = new List<SubAgentUpdateEvent>(); }
-        [Serializable] public class SubAgentTaskEventItem { public long id; public string task_id; public int step_num; public string event_type; public string tool_name; public string payload; public int tokens_delta; public string created_at; }
+        [Serializable] public class SubAgentTaskEventItem { public long id; public string task_id; public int step_num; public string event_type; public string tool_name; public string summary; public string payload; public int tokens_delta; public string created_at; }
         [Serializable] public class SubAgentTaskEventsResponse { public string task_id; public List<SubAgentTaskEventItem> events = new List<SubAgentTaskEventItem>(); }
         [Serializable] private class CancelSubAgentCommand { public string type = "cancel_subagent"; public string task_id; }
         [Serializable] private class SyncSubAgentsCommand { public string type = "sync_subagents"; public string session_id; }

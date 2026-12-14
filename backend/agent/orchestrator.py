@@ -29,7 +29,7 @@ REDIS_URL = f"redis://:{_REDIS_PASS}@redis-cache:6379/0"
 
 SUBAGENT_PROFILES = {
     "researcher": (
-        "You are a focused Research Sub-Agent. Use SearXNG, Qdrant, and read_agent_bus to gather verified facts. "
+        "You are a focused Research Sub-Agent. Use SearXNG, Qdrant, notes, wikipedia, and read_agent_bus to gather verified facts. "
         "Broadcast key discoveries via publish_agent_message and return a concise summary."
     ),
     "coder": (
@@ -160,18 +160,51 @@ class SubAgentOrchestrator:
         if token is not None:
             _active_orchestrator.reset(token)
 
+    async def _emit_hud_update(
+        self,
+        task_id: str,
+        agent_role: str,
+        status: str,
+        progress_pct: int,
+        current_step: str,
+        active_tool: str = "",
+        objective: str = "",
+        result_summary: str = "",
+        elapsed_ms: int = 0,
+        tokens_used: int = 0,
+    ) -> None:
+        await self.session.emit(
+            "subagent_update",
+            timestamp_ms=int(time.time() * 1000),
+            session_id=self.session.session_id,
+            task_id=task_id,
+            agent_role=agent_role,
+            status=status,
+            progress_pct=progress_pct,
+            current_step=current_step,
+            active_tool=active_tool,
+            objective=objective,
+            result_summary=result_summary,
+            elapsed_ms=elapsed_ms,
+            tokens_used=tokens_used,
+        )
+
     async def start_bus_listener(self) -> None:
         """Subscribe to Redis Pub/Sub so worker completions and peer messages inject into session.inbox."""
         if self._bus_task and not self._bus_task.done():
             return
         self._bus_task = self.session.spawn_background_task(
-            self._listen_redis_bus(), label=f"redis-bus:{self.session.session_id[:8]}"
+            self._listen_redis_bus(),
+            label=f"redis-bus:{str(self.session.session_id)[:8]}",
         )
 
     async def stop_bus_listener(self) -> None:
         if self._bus_task and not self._bus_task.done():
             self._bus_task.cancel()
-        await self.redis.aclose()
+        try:
+            await self.redis.aclose()
+        except Exception:
+            pass
 
     async def publish_bus_event(
         self,
@@ -347,33 +380,37 @@ class SubAgentOrchestrator:
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS public.agent_task_ledger (
-                    id uuid PRIMARY KEY,
-                    session_id uuid NOT NULL,
-                    parent_turn_id uuid,
+                    id serial PRIMARY KEY,
+                    task_id uuid NOT NULL UNIQUE,
+                    session_id text NOT NULL,
+                    spawn_turn_id integer REFERENCES public.conversation_turns(id) ON DELETE SET NULL,
+                    parent_task_id uuid,
                     agent_role text NOT NULL,
+                    model_name text,
                     objective text NOT NULL,
                     status text NOT NULL DEFAULT 'queued',
-                    progress integer NOT NULL DEFAULT 0,
-                    status_note text DEFAULT '',
-                    tool_whitelist jsonb NOT NULL DEFAULT '[]'::jsonb,
+                    progress_pct integer NOT NULL DEFAULT 0,
+                    current_step text DEFAULT '',
+                    active_tool text DEFAULT '',
+                    artifact_path text,
+                    max_tokens integer DEFAULT 0,
+                    tokens_used integer DEFAULT 0,
                     result_summary text,
-                    error_message text,
                     created_at timestamptz NOT NULL DEFAULT now(),
-                    started_at timestamptz,
+                    updated_at timestamptz NOT NULL DEFAULT now(),
                     completed_at timestamptz
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_task_ledger_session
                     ON public.agent_task_ledger (session_id, created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS public.agent_task_events (
-                    id bigserial PRIMARY KEY,
-                    task_id uuid NOT NULL REFERENCES public.agent_task_ledger(id) ON DELETE CASCADE,
-                    session_id uuid NOT NULL,
+                    id serial PRIMARY KEY,
+                    task_id uuid NOT NULL REFERENCES public.agent_task_ledger(task_id) ON DELETE CASCADE,
                     step_num integer NOT NULL,
                     event_type text NOT NULL,
                     tool_name text,
-                    summary text NOT NULL,
                     payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+                    tokens_delta integer DEFAULT 0,
                     created_at timestamptz NOT NULL DEFAULT now()
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_task_events_task
@@ -389,8 +426,8 @@ class SubAgentOrchestrator:
         async with db.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT id, task_id::text AS task_id, session_id::text AS session_id,
-                       step_num, event_type, tool_name, summary, payload, created_at
+                SELECT id, task_id::text AS task_id, step_num, event_type,
+                       tool_name, payload, tokens_delta, created_at
                 FROM public.agent_task_events
                 WHERE task_id = $1::uuid
                 ORDER BY id ASC
@@ -399,26 +436,34 @@ class SubAgentOrchestrator:
                 tid,
                 limit,
             )
-            results = []
-            for r in rows:
-                item = dict(r)
-                if item.get("created_at"):
-                    item["created_at"] = item["created_at"].isoformat()
-                if isinstance(item.get("payload"), str):
-                    try:
-                        item["payload"] = json.loads(item["payload"])
-                    except Exception:
-                        pass
-                results.append(item)
-            return results
+        results = []
+        for r in rows:
+            item = dict(r)
+            if item.get("created_at"):
+                item["created_at"] = item["created_at"].isoformat()
+            payload_val = item.get("payload")
+            if isinstance(payload_val, str):
+                try:
+                    payload_val = json.loads(payload_val)
+                except Exception:
+                    payload_val = {"raw": payload_val}
+            payload_dict = payload_val if isinstance(payload_val, dict) else {}
+            item["summary"] = (
+                payload_dict.get("summary")
+                or payload_dict.get("arguments")
+                or item.get("event_type", "")
+            )
+            item["payload"] = json.dumps(payload_dict)
+            results.append(item)
+        return results
 
     @staticmethod
     async def get_session_workers(
         session_id: str, task_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
-        sid = _parse_uuid(session_id)
-        if not db.pool or sid is None:
+        if not db.pool or not session_id:
             return []
+        sid_str = str(session_id)
         async with db.pool.acquire() as conn:
             if task_id:
                 tid = _parse_uuid(task_id)
@@ -426,50 +471,85 @@ class SubAgentOrchestrator:
                     return []
                 rows = await conn.fetch(
                     """
-                    SELECT id::text AS task_id, agent_role, objective, status, progress,
-                           status_note, result_summary, error_message, created_at, started_at, completed_at
+                    SELECT task_id::text AS task_id,
+                           session_id,
+                           agent_role,
+                           model_name,
+                           objective,
+                           status,
+                           progress_pct,
+                           COALESCE(current_step, '') AS current_step,
+                           COALESCE(active_tool, '') AS active_tool,
+                           COALESCE(result_summary, '') AS result_summary,
+                           COALESCE(tokens_used, 0) AS tokens_used,
+                           COALESCE(
+                               EXTRACT(EPOCH FROM (COALESCE(completed_at, now()) - created_at)) * 1000,
+                               0
+                           )::bigint AS elapsed_ms,
+                           created_at,
+                           updated_at,
+                           completed_at
                     FROM public.agent_task_ledger
-                    WHERE session_id = $1::uuid AND id = $2::uuid
+                    WHERE session_id = $1 AND task_id = $2::uuid
                     """,
-                    sid,
+                    sid_str,
                     tid,
                 )
             else:
                 rows = await conn.fetch(
                     """
-                    SELECT id::text AS task_id, agent_role, objective, status, progress,
-                           status_note, result_summary, error_message, created_at, started_at, completed_at
+                    SELECT task_id::text AS task_id,
+                           session_id,
+                           agent_role,
+                           model_name,
+                           objective,
+                           status,
+                           progress_pct,
+                           COALESCE(current_step, '') AS current_step,
+                           COALESCE(active_tool, '') AS active_tool,
+                           COALESCE(result_summary, '') AS result_summary,
+                           COALESCE(tokens_used, 0) AS tokens_used,
+                           COALESCE(
+                               EXTRACT(EPOCH FROM (COALESCE(completed_at, now()) - created_at)) * 1000,
+                               0
+                           )::bigint AS elapsed_ms,
+                           created_at,
+                           updated_at,
+                           completed_at
                     FROM public.agent_task_ledger
-                    WHERE session_id = $1::uuid
+                    WHERE session_id = $1
                     ORDER BY created_at DESC
-                    LIMIT 20
+                    LIMIT 25
                     """,
-                    sid,
+                    sid_str,
                 )
-            results = []
-            for r in rows:
-                item = dict(r)
-                for ts_col in ("created_at", "started_at", "completed_at"):
-                    if item.get(ts_col):
-                        item[ts_col] = item[ts_col].isoformat()
-                results.append(item)
-            return results
+        results = []
+        for r in rows:
+            item = dict(r)
+            for ts_col in ("created_at", "updated_at", "completed_at"):
+                if item.get(ts_col):
+                    item[ts_col] = item[ts_col].isoformat()
+            results.append(item)
+        return results
 
-    async def _resolve_latest_spawn_turn_id(self, conn) -> Optional[uuid.UUID]:
-        sid = _parse_uuid(self.session.session_id)
-        if sid is None:
+    async def _resolve_latest_spawn_turn_id(self, conn) -> Optional[int]:
+        if not self.session.session_id:
             return None
-        row = await conn.fetchrow(
-            """
-            SELECT id FROM public.dialogue_turns
-            WHERE session_id = $1::uuid
-              AND (role = 'assistant' OR turn_type = 'tool_call')
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            sid,
-        )
-        return row["id"] if row else None
+        try:
+            row = await conn.fetchrow(
+                """
+                SELECT id FROM public.conversation_turns
+                WHERE session_id = $1
+                  AND role = 'assistant'
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                str(self.session.session_id),
+            )
+            return int(row["id"]) if row else None
+        except Exception as exc:
+            print(f"[Orchestrator] spawn_turn_id lookup skipped: {exc}")
+            return None
 
     async def _record_step_event(
         self,
@@ -479,39 +559,41 @@ class SubAgentOrchestrator:
         summary: str,
         tool_name: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
+        tokens_delta: int = 0,
     ) -> None:
         tid = _parse_uuid(task_id)
-        sid = _parse_uuid(self.session.session_id)
-        if db.pool and tid is not None and sid is not None:
+        full_payload = {"summary": summary, **(payload or {})}
+
+        if db.pool and tid is not None:
             try:
                 async with db.pool.acquire() as conn:
                     await conn.execute(
                         """
                         INSERT INTO public.agent_task_events
-                            (task_id, session_id, step_num, event_type, tool_name, summary, payload)
-                        VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::jsonb)
+                            (task_id, step_num, event_type, tool_name, payload, tokens_delta)
+                        VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6)
                         """,
                         tid,
-                        sid,
                         step_num,
                         event_type,
                         tool_name,
-                        summary,
-                        json.dumps(payload or {}),)
+                        json.dumps(full_payload),
+                        int(tokens_delta),
+                    )
             except Exception as e:
                 print(f"[Orchestrator] Failed to insert step event for {task_id}: {e}")
 
-            await self.publish_bus_event(
-                event_type="step_event",
-                sender_role=self._worker_meta.get(task_id, {}).get("agent_role", "worker"),
-                sender_task_id=task_id,
-                payload={
-                    "step_num": step_num,
-                    "sub_event": event_type,
-                    "tool_name": tool_name,
-                    "summary": summary,
-                },
-                )
+        await self.publish_bus_event(
+            event_type="step_event",
+            sender_role=self._worker_meta.get(task_id, {}).get("agent_role", "worker"),
+            sender_task_id=task_id,
+            payload={
+                "step_num": step_num,
+                "sub_event": event_type,
+                "tool_name": tool_name,
+                "summary": summary,
+            },
+        )
 
     async def spawn(
         self,
@@ -522,31 +604,40 @@ class SubAgentOrchestrator:
     ) -> str:
         task_id = str(uuid.uuid4())
         tid = uuid.UUID(task_id)
-        sid = _parse_uuid(self.session.session_id)
-        whitelist = allowed_tools or []
+        sid_str = str(self.session.session_id)
 
-        if db.pool and sid is not None:
+        if db.pool:
             async with db.pool.acquire() as conn:
-                parent_turn_id = await self._resolve_latest_spawn_turn_id(conn)
+                spawn_turn_id = await self._resolve_latest_spawn_turn_id(conn)
                 await conn.execute(
                     """
                     INSERT INTO public.agent_task_ledger
-                        (id, session_id, parent_turn_id, agent_role, objective, status, progress, status_note, tool_whitelist)
-                    VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, 'queued', 0, 'Queued', $6::jsonb)
+                        (task_id, session_id, spawn_turn_id, agent_role, model_name, objective, status, progress_pct, current_step)
+                    VALUES ($1::uuid, $2, $3, $4, $5, $6, 'queued', 0, 'Queued')
                     """,
                     tid,
-                    sid,
-                    parent_turn_id,
+                    sid_str,
+                    spawn_turn_id,
                     agent_role,
+                    model_name,
                     objective,
-                    json.dumps(whitelist),
                 )
 
         self._worker_meta[task_id] = {
             "agent_role": agent_role,
             "objective": objective,
             "model_name": model_name,
+            "started_ts": time.monotonic(),
         }
+
+        await self._emit_hud_update(
+            task_id=task_id,
+            agent_role=agent_role,
+            status="queued",
+            progress_pct=0,
+            current_step="Queued",
+            objective=objective,
+        )
 
         task = self.session.spawn_background_task(
             self._run_worker(task_id, agent_role, objective, model_name, allowed_tools),
@@ -580,16 +671,18 @@ class SubAgentOrchestrator:
         return filtered + WORKER_BUS_TOOLS
 
     @staticmethod
-    def _trim_worker_messages(messages: List[Dict[str, Any]], token_budget: int) -> List[Dict[str, Any]]:
+    def _trim_worker_messages(
+        messages: List[Dict[str, Any]], token_budget: int
+    ) -> List[Dict[str, Any]]:
         """Drop middle tool exchanges if worker context approaches the slot limit."""
         char_budget = max(8000, int(token_budget * 3.5))
         while len(messages) > 6:
             total_chars = sum(len(json.dumps(m, default=str)) for m in messages)
             if total_chars <= char_budget:
                 break
-            del messages[2]
+            del messages[2:4]
         return messages
-    
+
     async def _run_worker(
         self,
         task_id: str,
@@ -602,6 +695,12 @@ class SubAgentOrchestrator:
         ctx_token = _active_worker_ctx.set({"role": agent_role, "task_id": task_id})
         max_steps = 25
         assistant_text = ""
+        started_ts = self._worker_meta.get(task_id, {}).get(
+            "started_ts", time.monotonic()
+        )
+
+        def elapsed_ms() -> int:
+            return int((time.monotonic() - started_ts) * 1000)
 
         try:
             if db.pool and tid is not None:
@@ -609,11 +708,23 @@ class SubAgentOrchestrator:
                     await conn.execute(
                         """
                         UPDATE public.agent_task_ledger
-                        SET status = 'running', started_at = now(), status_note = 'Running'
-                        WHERE id = $1::uuid
+                        SET status = 'running',
+                            current_step = 'Running',
+                            updated_at = now()
+                        WHERE task_id = $1::uuid
                         """,
                         tid,
                     )
+
+            await self._emit_hud_update(
+                task_id=task_id,
+                agent_role=agent_role,
+                status="running",
+                progress_pct=5,
+                current_step="Initializing worker...",
+                objective=objective,
+                elapsed_ms=elapsed_ms(),
+            )
 
             system_prompt = SUBAGENT_PROFILES.get(
                 agent_role, SUBAGENT_PROFILES["researcher"]
@@ -639,19 +750,33 @@ class SubAgentOrchestrator:
             for step in range(1, max_steps + 1):
                 messages = self._trim_worker_messages(messages, slot_ctx_limit)
                 progress = min(95, int((step / max_steps) * 100))
+                step_label = f"Step {step}/{max_steps}"
 
                 if db.pool and tid is not None:
                     async with db.pool.acquire() as conn:
                         await conn.execute(
                             """
                             UPDATE public.agent_task_ledger
-                            SET progress = $2, status_note = $3
-                            WHERE id = $1::uuid
+                            SET progress_pct = $2,
+                                current_step = $3,
+                                active_tool = '',
+                                updated_at = now()
+                            WHERE task_id = $1::uuid
                             """,
                             tid,
                             progress,
-                            f"Step {step}/{max_steps}",
+                            step_label,
                         )
+
+                await self._emit_hud_update(
+                    task_id=task_id,
+                    agent_role=agent_role,
+                    status="running",
+                    progress_pct=progress,
+                    current_step=step_label,
+                    objective=objective,
+                    elapsed_ms=elapsed_ms(),
+                )
 
                 assistant_text = ""
                 tool_calls: List[Dict[str, Any]] = []
@@ -699,6 +824,32 @@ class SubAgentOrchestrator:
                     t_name = tc_obj["function"]["name"]
                     t_args = tc_obj["function"]["arguments"]
 
+                    if db.pool and tid is not None:
+                        async with db.pool.acquire() as conn:
+                            await conn.execute(
+                                """
+                                UPDATE public.agent_task_ledger
+                                SET active_tool = $2,
+                                    current_step = $3,
+                                    updated_at = now()
+                                WHERE task_id = $1::uuid
+                                """,
+                                tid,
+                                t_name[:200],
+                                f"Running {t_name}",
+                            )
+
+                    await self._emit_hud_update(
+                        task_id=task_id,
+                        agent_role=agent_role,
+                        status="running",
+                        progress_pct=progress,
+                        current_step=f"Running {t_name}",
+                        active_tool=t_name,
+                        objective=objective,
+                        elapsed_ms=elapsed_ms(),
+                    )
+
                     await self._record_step_event(
                         task_id,
                         step,
@@ -735,15 +886,28 @@ class SubAgentOrchestrator:
                         """
                         UPDATE public.agent_task_ledger
                         SET status = 'completed',
-                            progress = 100,
-                            status_note = 'Completed',
+                            progress_pct = 100,
+                            current_step = 'Completed',
+                            active_tool = '',
                             result_summary = $2,
+                            updated_at = now(),
                             completed_at = now()
-                        WHERE id = $1::uuid
+                        WHERE task_id = $1::uuid
                         """,
                         tid,
                         final_text,
                     )
+
+            await self._emit_hud_update(
+                task_id=task_id,
+                agent_role=agent_role,
+                status="completed",
+                progress_pct=100,
+                current_step="Completed",
+                objective=objective,
+                result_summary=final_text[:1000],
+                elapsed_ms=elapsed_ms(),
+            )
 
             await self._record_step_event(
                 task_id, max_steps, "completed", final_text[:300]
@@ -763,21 +927,32 @@ class SubAgentOrchestrator:
                         """
                         UPDATE public.agent_task_ledger
                         SET status = 'cancelled',
-                            status_note = 'Cancelled',
+                            current_step = 'Cancelled',
+                            active_tool = '',
+                            updated_at = now(),
                             completed_at = now()
-                        WHERE id = $1::uuid AND status IN ('queued', 'running')
+                        WHERE task_id = $1::uuid AND status IN ('queued', 'running')
                         """,
                         tid,
                     )
+            await self._emit_hud_update(
+                task_id=task_id,
+                agent_role=agent_role,
+                status="cancelled",
+                progress_pct=0,
+                current_step="Cancelled",
+                objective=objective,
+                elapsed_ms=elapsed_ms(),
+                )
             await self.publish_bus_event(
                 event_type="worker_cancelled",
                 sender_role=agent_role,
                 sender_task_id=task_id,
                 target_role="aria",
                 payload={"reason": "cancelled"},
-            )
+                )
             raise
-
+        
         except Exception as e:
             err_msg = str(e)
             if db.pool and tid is not None:
@@ -786,28 +961,39 @@ class SubAgentOrchestrator:
                         """
                         UPDATE public.agent_task_ledger
                         SET status = 'failed',
-                            status_note = 'Failed',
-                            error_message = $2,
-                            completed_at = now()
-                        WHERE id = $1::uuid
+                        current_step = 'Failed',
+                        active_tool = '',
+                        result_summary = $2,
+                        updated_at = now(),
+                        completed_at = now()
+                        WHERE task_id = $1::uuid
                         """,
                         tid,
                         err_msg,
-                    )
+                        )
+            await self._emit_hud_update(
+                task_id=task_id,
+                agent_role=agent_role,
+                status="failed",
+                progress_pct=0,
+                current_step="Failed",
+                objective=objective,
+                result_summary=err_msg[:500],
+                elapsed_ms=elapsed_ms(),
+                )
             await self._record_step_event(
                 task_id, 0, "error", f"Worker failed: {err_msg[:300]}"
-            )
+                )    
             await self.publish_bus_event(
                 event_type="worker_completed",
                 sender_role=agent_role,
                 sender_task_id=task_id,
                 target_role="aria",
                 payload={"summary": f"Sub-agent failed with error: {err_msg}"},
-            )
-
+                )
         finally:
             _active_worker_ctx.reset(ctx_token)
-
+                
     async def cancel_worker(self, task_id: str) -> bool:
         task = self.active_workers.get(task_id)
         if task and not task.done():
@@ -836,3 +1022,30 @@ class SubAgentOrchestrator:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.active_workers.clear()
+
+    async def _emit_worker_update(
+        self,
+        task_id: str,
+        agent_role: str,
+        status: str,
+        progress_pct: int,
+        current_step: str,
+        objective: str = "",
+        result_summary: str = "",
+        active_tool: str = "",
+        elapsed_ms: int = 0,
+    ) -> None:
+        await self.session.emit(
+            "subagent_update",
+            timestamp_ms=int(time.time() * 1000),
+            session_id=self.session.session_id,
+            task_id=task_id,
+            agent_role=agent_role,
+            status=status,
+            progress_pct=progress_pct,
+            current_step=current_step,
+            active_tool=active_tool,
+            objective=objective,
+            result_summary=result_summary,
+            elapsed_ms=elapsed_ms,
+        )

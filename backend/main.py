@@ -465,30 +465,39 @@ class AgentSession:
     async def record_turn(
         self,
         role: str,
-        content: str,
-        turn_type: str = "message",
+        content: Optional[str] = None,
         reasoning: Optional[str] = None,
-        model: Optional[str] = None,
-        tool_name: Optional[str] = None,
+        tool_calls: Optional[List[Dict]] = None,
         tool_call_id: Optional[str] = None,
-        tool_payload: Optional[Dict] = None,
-        parent_id: Optional[str] = None,
-    ):
+        attachments: Optional[List[Dict]] = None,
+        model: Optional[str] = None,
+        conversation_name: Optional[str] = None,
+        turn_type: Optional[str] = None,
+        tool_name: Optional[str] = None,
+    ) -> str:
+        msg_id = str(uuid.uuid4())
+        parent_id = self.last_msg_id
         try:
-            self.last_msg_id = await ConversationStore.append_turn(
+            await ConversationStore.append_turn(
                 session_id=self.session_id,
                 role=role,
                 content=content,
-                turn_type=turn_type,
+                msg_id=msg_id,
+                parent_id=parent_id,
                 reasoning=reasoning,
-                model=model,
-                tool_name=tool_name,
+                tool_calls=tool_calls,
                 tool_call_id=tool_call_id,
-                tool_payload=tool_payload,
-                parent_id=parent_id or self.last_msg_id,
+                attachments=attachments,
+                model=model,
+                user_id=self.user_id,
+                source="aria-ui",
+                conversation_name=conversation_name,
             )
+            self.last_msg_id = msg_id
         except Exception as exc:
             print(f"[ARIA] Failed to persist turn: {exc}")
+        return msg_id
+
       
     async def enqueue_event(self, event: Dict):
         await self.inbox.put(event)
@@ -586,37 +595,6 @@ class AgentSession:
                 msg["tool_call_id"] = t["tool_call_id"]
             self.history.append(msg)
 
-    async def record_turn(
-        self,
-        role: str,
-        content: Optional[str] = None,
-        reasoning: Optional[str] = None,
-        tool_calls: Optional[List[Dict]] = None,
-        tool_call_id: Optional[str] = None,
-        attachments: Optional[List[Dict]] = None,
-        model: Optional[str] = None,
-        conversation_name: Optional[str] = None,
-    ) -> str:
-        msg_id = str(uuid.uuid4())
-        parent_id = self.last_msg_id
-        await ConversationStore.append_turn(
-            session_id=self.session_id,
-            role=role,
-            content=content,
-            msg_id=msg_id,
-            parent_id=parent_id,
-            reasoning=reasoning,
-            tool_calls=tool_calls,
-            tool_call_id=tool_call_id,
-            attachments=attachments,
-            model=model,
-            user_id=self.user_id,
-            source="aria-ui",
-            conversation_name=conversation_name,
-        )
-        self.last_msg_id = msg_id
-        return msg_id
-    
     async def ask_user(self, question: str, model_name: str) -> str:
         """Pause the current task, ask a clarifying question, and wait for the answer."""
         loop = asyncio.get_running_loop()
@@ -651,15 +629,31 @@ class AgentSession:
                     sys_prompt = load_aria_system_prompt()
                     if not self.history or self.history[0].get("role") != "system":
                         self.history.insert(0, {"role": "system", "content": sys_prompt})
+                        await self.record_turn(
+                            role="system", content=sys_prompt, model=model_name
+                            )
                     else:
                         self.history[0]["content"] = sys_prompt
 
-                    compacted = await compactor.compact(
-                        self.history, max_ctx=slot_ctx_limit
+                    self.history, compact_stats = await compactor.compact_if_needed(session_id=self.session_id,
+                        history=self.history, 
+                        model_name=model_name,
+                        max_ctx=slot_ctx_limit,
+                        user_id=self.user_id,
                     )
-                    if compacted is not None:
-                        self.history = compacted
                     messages_snapshot = list(self.history)
+                    
+                if compact_stats:
+                    await self.emit(
+                        "status_update",
+                        content=(
+                            f"Context compacted ({compact_stats['strategy']}): "
+                            f"{compact_stats['before_tokens']} -> {compact_stats['after_tokens']} tokens"
+                        ),
+                    )
+                    await self.emit("context_compacted", **compact_stats)
+
+                self.schedule_metadata_emit(include_active_draft=False)
 
                 self.active_draft = {
                     "content": "",
@@ -668,42 +662,67 @@ class AgentSession:
                     "model": model_name,
                 }
 
-                tts: Optional[SentenceTtsStreamer] = None
-                if self.tts_enabled:
-                    tts = SentenceTtsStreamer(self)
-                    tts.start()
-                    self.active_tts = tts
+                tts = SentenceTtsStreamer(self)
+                self.active_tts = tts
+                tts_started = False
+                pending_tts_chunks: List[str] = []
 
-                assistant_text = ""
-                reasoning_text = ""
+
+                assistant_chunks: List[str] = []
+                reasoning_chunks: List[str] = []
                 tool_calls: List[Dict] = []
+                token_tick = 0
 
                 async for event in Adapter.call_llm_events(
                     model_name=model_name,
                     messages=messages_snapshot,
+                    tools=mcp_manager.openai_tools,
                     reasoning_control=True,
                 ):
+                    self.touch_activity()
                     ev_type = event.get("type")
 
                     if ev_type == "stream_started":
                         self.active_completion_id = event.get("completion_id")
 
-                    elif ev_type == "reasoning":
+                    elif ev_type == "reasoning_chunk":
                         chunk = event.get("chunk", "")
-                        reasoning_text += chunk
-                        self.active_draft["reasoning"] = reasoning_text
-                        await self.emit("reasoning_delta", content=chunk)
+                        reasoning_chunks.append(chunk)
+                        self.active_draft["reasoning"] += chunk
+                        await self.emit("reasoning_chunk", content=event["chunk"])
+                        token_tick += 1
+                        if token_tick % 25 == 0:
+                            self.schedule_metadata_emit(include_active_draft=True)
 
-                    elif ev_type == "content":
+                    elif ev_type == "content_chunk":
                         chunk = event.get("chunk", "")
-                        assistant_text += chunk
-                        self.active_draft["content"] = assistant_text
-                        await self.emit("content_delta", content=chunk)
-                        if tts is not None:
-                            tts.push_text(chunk)
+                        assistant_chunks += chunk
+                        self.active_draft["content"] += chunk
+                        await self.emit("content_chunk", content=event["chunk"])
+                        token_tick += 1
+                        if token_tick % 25 == 0:
+                            self.schedule_metadata_emit(include_active_draft=True)
+                            
+                        if self.tts_enabled and not tool_calls:
+                            pending_tts_chunks.append(chunk)
+                            if not tts_started and len(pending_tts_chunks) >= 6:
+                                tts.start()
+                                tts_started = True
+                                for c in pending_tts_chunks:
+                                    tts.push_text(c)
+                                pending_tts_chunks.clear()
+                            elif tts_started:
+                                tts.push_text(chunk)
 
                     elif ev_type == "tool_call":
-                        tool_calls.append(event["tool_call"])
+                        tc = event["tool_call"]
+                        tool_calls.append(tc)
+                        pending_tts_chunks.clear()
+                        if tts_started:
+                            await tts.cancel()
+                            tts_started = False
+                        self.active_draft["tool_calls"].append(tc)
+                        await self.emit("tool_call", tool=tc)
 
                     elif ev_type == "timings":
                         await self.emit(
@@ -714,6 +733,10 @@ class AgentSession:
                         )
 
                 self.active_completion_id = None
+                
+                raw_reply = "".join(assistant_chunks)
+                full_reply, _ = compactor.sanitize_unfinished_output(raw_reply)
+                full_reasoning = "".join(reasoning_chunks) or None
 
                 if tts is not None:
                     await tts.finish()
@@ -726,20 +749,34 @@ class AgentSession:
                     "model": None,
                 }
 
+                # Final response pass (no tool calls)
                 if not tool_calls:
-                    async with self.history_lock:
-                        self.history.append(
-                            {"role": "assistant", "content": assistant_text}
+                    if self.tts_enabled:
+                        if not tts_started and pending_tts_chunks:
+                            tts.start()
+                            tts_started = True
+                            for c in pending_tts_chunks:
+                                tts.push_text(c)
+                        if tts_started:
+                            await tts.finish()
+                    self.active_tts = None
+
+                    if full_reply or full_reasoning:
+                        async with self.history_lock:
+                            self.history.append(
+                                {"role": "assistant", "content": full_reply}
+                            )
+                        await self.record_turn(
+                            role="assistant",
+                            content=full_reply,
+                            reasoning=full_reasoning,
+                            model=model_name,
                         )
-                    await self.record_turn(
-                        role="assistant",
-                        content=assistant_text,
-                        reasoning=reasoning_text or None,
-                        model=model_name,
-                    )
                     self.schedule_metadata_emit(include_active_draft=False)
                     break
-
+                
+                # Tool execution pass
+                self.active_tts = None
                 formatted_tcs = [
                     {
                         "id": tc.get("id") or f"call_{uuid.uuid4().hex[:8]}",
@@ -756,17 +793,16 @@ class AgentSession:
                     self.history.append(
                         {
                             "role": "assistant",
-                            "content": assistant_text or None,
+                            "content": full_reply or None,
                             "tool_calls": formatted_tcs,
                         }
                     )
                 await self.record_turn(
                     role="assistant",
-                    content=assistant_text or None,
-                    reasoning=reasoning_text or None,
+                    content=full_reply or None,
+                    reasoning=full_reasoning,
                     tool_calls=formatted_tcs,
                     model=model_name,
-                    turn_type="tool_call",
                 )
 
                 for tc_obj in formatted_tcs:
@@ -774,32 +810,36 @@ class AgentSession:
                     t_name = tc_obj["function"]["name"]
                     t_args = tc_obj["function"]["arguments"]
 
-                    await self.emit(
-                        "tool_call",
-                        tool_call_id=tc_id,
-                        name=t_name,
-                        arguments=t_args,
-                    )
-
                     if t_name == "ask_clarification":
                         parsed_args = json.loads(t_args or "{}")
-                        question = parsed_args.get("question", "")
-                        self.state = SessionState.AWAITING_USER
-                        loop = asyncio.get_running_loop()
-                        self.pending_question = loop.create_future()
-                        await self.emit(
-                            "clarification_request",
-                            tool_call_id=tc_id,
-                            question=question,
+                        question = parsed_args.get(
+                            "question", "Could you clarify what you need?"
                         )
-                        user_reply = await self.pending_question
-                        self.pending_question = None
-                        self.state = SessionState.STREAMING
-                        tool_result = json.dumps({"user_answer": user_reply})
-                    else:
-                        tool_result = await mcp_manager.execute_tool(t_name, t_args)
+                        self.state = SessionState.AWAITING_USER
 
-                    tool_result_str = str(tool_result)
+                        if self.tts_enabled:
+                            clarify_tts = SentenceTtsStreamer(self)
+                            self.active_tts = clarify_tts
+                            clarify_tts.start()
+                            clarify_tts.push_text(question)
+                            await clarify_tts.finish()
+                            self.active_tts = None
+
+                        user_reply = await self.ask_user(question, model_name)
+                        self.state = SessionState.STREAMING
+                        tool_result_str = json.dumps({"user_answer": user_reply})
+                    else:
+                        await self.emit(
+                            "status_update", content=f"Running tool: {t_name}..."
+                        )
+                        try:
+                            tool_result = await mcp_manager.execute_tool(t_name, t_args)
+                        except Exception as tool_err:
+                            tool_result = json.dumps(
+                                {"error": f"Tool '{t_name}' failed: {tool_err}"}
+                            )
+                        tool_result_str = str(tool_result)
+
                     await self.emit(
                         "tool_result",
                         tool_call_id=tc_id,
@@ -820,8 +860,6 @@ class AgentSession:
                         role="tool",
                         content=tool_result_str,
                         tool_call_id=tc_id,
-                        tool_name=t_name,
-                        turn_type="tool_result",
                     )
 
                 self.schedule_metadata_emit(include_active_draft=False)
@@ -836,43 +874,42 @@ class AgentSession:
             self.orchestrator.reset_context(orch_token)
             if self.state != SessionState.INTERRUPTED:
                 self.state = SessionState.IDLE
-            
-        await self.emit("done", session_id=self.session_id)
-        
+            await self.emit("done", session_id=self.session_id)
+
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(
+    websocket: WebSocket,
+    session_id: Optional[str] = Query(default=None),
+    user_id: str = Query(default="zakk"),
+):
     await websocket.accept()
     default_model = (settings.instances[0].name if settings.instances else "ARIA-27B-Multimodal")
-    session = AgentSession(websocket)
-    await session.orchestrator.start_bus_listener()
+    session = AgentSession(websocket, session_id=session_id, user_id=user_id)
+    
+    if session_id:
+        await session.load_existing_history()
+        await session.sanitize_history_structure()
     
     # Immediately emit session_init so AriaHudFeatureManager unlocks the HUD
     await session.emit("session_init", session_id=session.session_id)
     session.schedule_metadata_emit(include_active_draft=False)
+    await session.orchestrator.start_bus_listener()   
     
-    async def _switch_session(new_sid: str, user_id: Optional[str] = None):
-        if user_id:
-            session.user_id = user_id
+    async def _switch_session(new_sid: str, req_uid: Optional[str] = None):
+        if req_uid:
+            session.user_id = req_uid
         if not new_sid or new_sid == session.session_id:
             return
+        await session.barge_in()
         await session.orchestrator.cancel_all()
         await session.orchestrator.stop_bus_listener()
         session.session_id = new_sid
         session.last_msg_id = None
-        session.orchestrator = SubAgentOrchestrator(session, mcp_manager)
-        turns = await ConversationStore.get_session_turns(new_sid)
         async with session.history_lock:
-            session.history = [
-                {
-                    k: v
-                    for k, v in t.items()
-                    if k in ("role", "content", "tool_calls", "tool_call_id", "name")
-                    and v is not None
-                }
-                for t in turns
-            ]
-            if turns:
-                session.last_msg_id = turns[-1].get("id")
+            session.history.clear()
+        session.orchestrator = SubAgentOrchestrator(session, mcp_manager)
+        await session.load_existing_history()
+        await session.sanitize_history_structure()
         await session.orchestrator.start_bus_listener()
         session.schedule_metadata_emit(include_active_draft=False)
 
@@ -885,6 +922,7 @@ async def websocket_endpoint(websocket: WebSocket):
         try:
             while True:
                 raw = await websocket.receive_text()
+                print(f"[ARIA WS RECV] {raw[:300]}")
                 data = json.loads(raw)
                 msg_type = data.get("type", "message")
                 session.touch_activity()
@@ -895,6 +933,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     if req_sid:
                         await _switch_session(req_sid, req_uid)
                     await session.emit("session_init", session_id=session.session_id)
+                    session.schedule_metadata_emit(include_active_draft=False)
 
                 elif msg_type == "set_tts":
                     session.tts_enabled = bool(data.get("enabled", True))
@@ -912,13 +951,22 @@ async def websocket_endpoint(websocket: WebSocket):
                         data.get("model_name") or data.get("model") or default_model
                     )
                     slot_ctx = await Adapter.get_slot_ctx_size(model_name)
+                    await session.emit(
+                        "status_update", content="Compacting conversation context..."
+                    )
                     async with session.history_lock:
-                        compacted = await compactor.compact(
-                            session.history, max_ctx=slot_ctx, force=True
+                        session.history, compact_stats = await compactor.compact_if_needed(
+                            session_id=session.session_id,
+                            history=session.history,
+                            model_name=model_name,
+                            max_ctx=slot_ctx,
+                            user_id=session.user_id,
+                            force=True,
                         )
-                        if compacted is not None:
-                            session.history = compacted
-                    await session.emit("context_compacted", session_id=session.session_id)
+                    if compact_stats:
+                        await session.emit("context_compacted", **compact_stats)
+                    else:
+                        await session.emit("context_compacted", skipped=True)
                     session.schedule_metadata_emit(include_active_draft=False)
 
                 elif msg_type == "sync_subagents":
@@ -947,17 +995,12 @@ async def websocket_endpoint(websocket: WebSocket):
                         or data.get("text")
                         or ""
                     )
-                    image_url = data.get("image_url") or ""
-                    if not prompt_text and not image_url:
-                        continue
+                    image_url = (data.get("image_url") or "").strip()
+                    file_path = (data.get("file_path") or "").strip()
+                    file_name = (data.get("file_name") or "").strip()
 
-                    if image_url:
-                        user_content = [
-                            {"type": "text", "text": prompt_text or "Analyze this image."},
-                            {"type": "image_url", "image_url": {"url": image_url}},
-                        ]
-                    else:
-                        user_content = prompt_text
+                    if not prompt_text and not image_url and not file_path:
+                        continue
 
                     model_name = (
                         data.get("model_name") or data.get("model") or default_model
@@ -972,7 +1015,11 @@ async def websocket_endpoint(websocket: WebSocket):
 
                     event = {
                         "type": "user_message",
-                        "content": user_content,
+                        "prompt": prompt_text,
+                        "image_url": image_url,
+                        "file_path": file_path,
+                        "file_name": file_name,
+                        "attachments": list(data.get("attachments") or []),
                         "model": model_name,
                     }
                     is_busy = (
@@ -994,45 +1041,203 @@ async def websocket_endpoint(websocket: WebSocket):
         try:
             while True:
                 event = await session.inbox.get()
+                print(f"[ARIA WORKER] dequeued event: {event.get('type')}")
                 ev_type = event.get("type")
                 model_name = event.get("model") or default_model
 
-                if ev_type in ("user_message", "background_result", "system_impulse"):
-                    content = event.get("content", "")
+                if ev_type == "system_impulse":
+                    impulse_prompt = (
+                        event.get("prompt") or event.get("content") or ""
+                    ).strip()
+                    if impulse_prompt:
+                        await session.run_spontaneous_impulse(impulse_prompt, model_name)
+                    continue
+
+                if ev_type == "background_result":
+                    bg_text = (
+                        event.get("prompt") or event.get("content") or ""
+                    ).strip()
+                    if not bg_text:
+                        continue
                     async with session.history_lock:
-                        session.history.append({"role": "user", "content": content})
+                        session.history.append({"role": "user", "content": bg_text})
+                    await session.record_turn(role="user", content=bg_text)
+                    session.schedule_metadata_emit(include_active_draft=False)
+
+                    if session.dialogue_task and not session.dialogue_task.done():
+                        await session.barge_in()
+                    session.dialogue_task = asyncio.create_task(
+                        session.run_turn(model_name=model_name)
+                    )
+                    continue
+
+                if ev_type == "user_message":
+                    # Coalesce rapid consecutive messages within 150ms
+                    await asyncio.sleep(0.15)
+                    batch = [event]
+                    while not session.inbox.empty():
+                        peek = session.inbox.get_nowait()
+                        if peek.get("type") != "user_message":
+                            session.inbox.put_nowait(peek)
+                            break
+                        batch.append(peek)
+
+                    merged_prompts: List[str] = []
+                    image_blocks: List[Dict] = []
+                    file_notes: List[str] = []
+                    db_attachments: List[Dict] = []
+
+                    for item in batch:
+                        raw_prompt = item.get("prompt")
+                        if raw_prompt is None:
+                            raw_prompt = item.get("content")
+
+                        if isinstance(raw_prompt, list):
+                            for part in raw_prompt:
+                                if isinstance(part, dict):
+                                    if part.get("type") == "text" and part.get("text"):
+                                        merged_prompts.append(str(part["text"]).strip())
+                                    elif part.get("type") == "image_url":
+                                        image_blocks.append(part)
+                        elif isinstance(raw_prompt, str) and raw_prompt.strip():
+                                merged_prompts.append(raw_prompt.strip())
+
+                        img_url = (item.get("image_url") or "").strip()
+                        f_path = (item.get("file_path") or "").strip()
+                        f_name = (item.get("file_name") or "").strip()
+
+                        if img_url:
+                            image_blocks.append(
+                                {"type": "image_url", "image_url": {"url": img_url}}
+                            )
+                            if f_name or f_path:
+                                file_notes.append(
+                                    f"[Image attached: {f_name} | path: {f_path}]"
+                                )
+                            db_attachments.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": img_url},
+                                    "filename": f_name,
+                                    "file_path": f_path,
+                                }
+                            )
+                        elif f_path:
+                            file_notes.append(
+                                f"[File attached: {f_name} | path: {f_path}]"
+                            )
+                            db_attachments.append(
+                                {
+                                    "type": "file",
+                                    "filename": f_name,
+                                    "file_path": f_path,
+                                }
+                            )
+
+                        for att in item.get("attachments") or []:
+                            db_attachments.append(att)
+                            if (
+                                att.get("type") == "image_url"
+                                and att.get("image_url", {}).get("url")
+                            ):
+                                image_blocks.append(
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": att["image_url"]["url"]
+                                        },
+                                    }
+                                )
+                            elif att.get("file_path"):
+                                file_notes.append(
+                                    f"[File attached: {att.get('filename', '')} | path: {att['file_path']}]"
+                                )
+
+                    combined_prompt = "\n".join(merged_prompts).strip()
+                    db_text = "\n".join(
+                        file_notes + ([combined_prompt] if combined_prompt else [])
+                    ).strip()
+
+                    if not db_text and not image_blocks:
+                        print("[ARIA WORKER] Empty user_message dropped")
+                        continue
+
+                    if image_blocks:
+                        llm_content = [
+                            {
+                                "type": "text",
+                                "text": db_text or "Analyze this image.",
+                            }
+                        ] + image_blocks
+                    else:
+                        llm_content = db_text
+
+                    async with session.history_lock:
+                        is_new_conv = len(session.history) <= 1
+                        session.history.append(
+                            {"role": "user", "content": llm_content}
+                        )
+
+                    auto_title = (
+                        (combined_prompt or db_text)[:60] if is_new_conv else None
+                    )
                     await session.record_turn(
                         role="user",
-                        content=(
-                            content if isinstance(content, str) else json.dumps(content)
-                        ),
-                        turn_type=ev_type,
+                        content=db_text or "",
+                        attachments=db_attachments or None,
+                        conversation_name=auto_title,
                     )
                     session.schedule_metadata_emit(include_active_draft=False)
 
                     if session.dialogue_task and not session.dialogue_task.done():
                         await session.barge_in()
 
+                    print(f"[ARIA WORKER] Starting run_turn for model={model_name}")
                     session.dialogue_task = asyncio.create_task(
                         session.run_turn(model_name=model_name)
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as loop_exc:
+            import traceback
+            print(f"[ARIA WORKER ERROR] {loop_exc}")
+            traceback.print_exc()
+            await session.emit("error", message=str(loop_exc))
+        except asyncio.CancelledError:
+            pass
+
+    async def impulse_scheduler():
+        """Periodically checks if ARIA should chime in naturally during idle pauses."""
+        try:
+            while True:
+                await asyncio.sleep(30)
+                idle_seconds = time.monotonic() - session.last_activity_ts
+                if (
+                    session.state == SessionState.IDLE
+                    and 25 <= idle_seconds <= 180
+                    and session.history
+                ):
+                    await session.run_spontaneous_impulse(
+                        f"User has been quiet for {int(idle_seconds)}s.",
+                        default_model,
                     )
         except asyncio.CancelledError:
             pass
 
     recv_task = asyncio.create_task(receiver())
     work_task = asyncio.create_task(worker())
+    impulse_task = asyncio.create_task(impulse_scheduler())
 
     try:
         await recv_task
     finally:
         work_task.cancel()
-        if session.dialogue_task and not session.dialogue_task.done():
-            session.dialogue_task.cancel()
-        if session.active_tts is not None:
-            await session.active_tts.cancel()
+        impulse_task.cancel()
+        await session.barge_in()
         await session.orchestrator.cancel_all()
         await session.orchestrator.stop_bus_listener()
-
+        for bg in list(session.bg_tasks):
+            bg.cancel()
 
 @app.websocket("/ws/realtime")
 async def realtime_audio_proxy(
