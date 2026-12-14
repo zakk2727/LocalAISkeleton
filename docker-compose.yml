@@ -71,8 +71,13 @@ services:
           memory: 3G       # bge-m3-Q8_0 is ~600MB + context overhead
     command: >
       -m /models/bge-m3-Q8_0.gguf
+      --alias bge-m3
       --port 8082
       --host 0.0.0.0
+      --pooling mean
+      -c 8192
+      -b 8192
+      -ub 8192
       -t 4
       -ngl 0
       --embedding
@@ -90,8 +95,13 @@ services:
           memory: 3G       # bge-reranker-large-q8_0 is ~600MB + batch overhead
     command: >
       -m /models/bge-reranker-large-q8_0.gguf
+      --alias bge-reranker-large
       --port 8083
       --host 0.0.0.0
+      -np 1
+      -c 512
+      -b 512
+      -ub 512
       -t 4
       -ngl 0
       --reranking 

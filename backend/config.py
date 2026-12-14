@@ -7,7 +7,7 @@ class ModelInstance(BaseModel):
     model_id: str
     temperature: float = 0.7
     top_p: float = 0.9
-    max_context: int = 65536  # Default context window
+    max_context: int = 131072  # Default context window
     # Additional parameters can be added here
 
 class Config(BaseModel):

@@ -29,10 +29,17 @@ from memory_store import (
     async_recall,
     async_stats,
 )
+
+from knowledge_memory import (
+    agent_pref_add as km_agent_pref_add,
+    agent_pref_recall as km_agent_pref_recall,
+    episodic_memory_recall as km_episodic_memory_recall,
+    kb_ingest_path as km_kb_ingest_path,
+    kb_search as km_kb_search,
+)
+
 from wikipedia_tool import search_wikipedia, extract_wikipedia_tables
 from conversation_insights import extract_session, resolve_session
-
-
 
 mcp = FastMCP("ARIA-tools")
 
@@ -57,7 +64,6 @@ def _memory_run(*args: str) -> dict[str, Any]:
         raise RuntimeError(f"memory_store {args[0]} failed: {proc.stderr.strip()[:500]}")
     return json.loads(proc.stdout)
 
-
 @mcp.tool()
 async def memory_add(
     text: str,
@@ -72,7 +78,6 @@ async def memory_add(
     """
     return await async_add(text=text, user=user, source=source, no_refresh=no_refresh)
 
-
 @mcp.tool()
 async def memory_recall(
     query: str,
@@ -85,18 +90,15 @@ async def memory_recall(
     """
     return await async_recall(query=query, user=user, top_k=top_k)
 
-
 @mcp.tool()
 async def memory_digest(user: str = "zakk", force: bool = False) -> dict[str, Any]:
     """(Re)generate the LLM digest of stored user preferences. Skips unless forced or trigger hit."""
     return await async_digest(user=user, force=force)
 
-
 @mcp.tool()
 async def memory_stats(user: str = "zakk") -> dict[str, Any]:
     """Counts per kind, pending observations since last digest, and last digest timestamp."""
     return await async_stats(user=user)
-
 
 @mcp.tool()
 async def memory_list(
@@ -107,7 +109,6 @@ async def memory_list(
     """List stored memory items (optionally filtered by kind: observation|digest), newest first."""
     return await async_list(user=user, kind=kind, limit=limit)
 
-
 @mcp.tool()
 async def memory_promote(pg_id: int) -> dict[str, Any]:
     """Promote a confirmed transient observation to stable (confidence 1.0).
@@ -116,6 +117,103 @@ async def memory_promote(pg_id: int) -> dict[str, Any]:
     memory_list; updates the PG row and syncs the matching Qdrant point payload.
     """
     return await async_promote(pg_id=pg_id)
+
+@mcp.tool()
+async def agent_pref_add(
+    text: str,
+    category: str = "workflow",
+    agent_id: str = "aria_core",
+    stability: str = "stable",
+    confidence: float = 1.0,
+) -> dict[str, Any]:
+    """Store a durable operational rule, tool heuristic, or learned habit for ARIA.
+
+    Categories: 'tool_rule' | 'style' | 'workflow' | 'recovery'.
+    Deduplicates automatically against existing agent rules (cosine > 0.92).
+    """
+    return await km_agent_pref_add(
+        text=text,
+        category=category,
+        agent_id=agent_id,
+        stability=stability,
+        confidence=confidence,
+    )
+
+@mcp.tool()
+async def agent_pref_recall(
+    query: str,
+    agent_id: str = "aria_core",
+    category: str = None,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    """Hybrid dense+sparse recall + rerank over ARIA's stored operational rules and habits.
+
+    Call before writing SQL, running multi-step tool workflows, or modifying platform files.
+    """
+    return await km_agent_pref_recall(
+        query=query,
+        agent_id=agent_id,
+        category=category,
+        top_k=top_k,
+    )
+
+@mcp.tool()
+async def episodic_memory_recall(
+    query: str,
+    session_id: str = None,
+    role: str = None,
+    user_id: str = "zakk",
+    top_k: int = 8,
+) -> dict[str, Any]:
+    """Search past conversation turns and tool outputs across sessions using hybrid dense+sparse retrieval.
+
+    Filter optionally by `session_id` or `role` ('user'|'assistant'|'tool').
+    Use when recalling prior debugging steps, decisions, or context beyond the active window.
+    """
+    return await km_episodic_memory_recall(
+        query=query,
+        session_id=session_id,
+        role=role,
+        user_id=user_id,
+        top_k=top_k,
+    )
+
+@mcp.tool()
+async def kb_ingest_path(
+    target_path: str,
+    domain: str = "general",
+    chunk_size: int = 1200,
+    overlap: int = 200,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Ingest a file or directory inside /ai-platform into the static Qdrant `knowledge_base`.
+
+    Skips unchanged chunks via SHA-256 content hashing unless force=True.
+    """
+    resolved = _resolve_sandbox_path(target_path)
+    return await km_kb_ingest_path(
+        target_path=str(resolved),
+        domain=domain,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        force=force,
+    )
+
+@mcp.tool()
+async def kb_search(
+    query: str,
+    domain: str = None,
+    top_k: int = 6,
+) -> dict[str, Any]:
+    """Hybrid dense+sparse search + bge-reranker-large over the static `knowledge_base` collection.
+
+    Use first for platform architecture, internal mesh URLs, local docs, and reference manuals.
+    """
+    return await km_kb_search(
+        query=query,
+        domain=domain,
+        top_k=top_k,
+    )
 
 @mcp.tool()
 async def extract_session_insights(
@@ -190,7 +288,6 @@ def dump_to_tmp(name: str, content: str) -> str:
         f.write(content)
     return file_path
 
-
 @mcp.tool()
 def add_note(content: str) -> str:
     """Append content to today's note file in the notes directory."""
@@ -235,7 +332,6 @@ def pg_list_tables(schema: str = "public", pattern: str = None) -> Any:
     return json.loads(proc.stdout) if proc.stdout.strip() else {
         "error": proc.stderr.strip()[:500]}
 
-
 @mcp.tool()
 def pg_describe_table(table: str, schema: str = "public") -> Any:
     """Full schema of one table: columns (name, type, not_null, default),
@@ -250,7 +346,6 @@ def pg_describe_table(table: str, schema: str = "public") -> Any:
     return json.loads(proc.stdout) if proc.stdout.strip() else {
         "error": proc.stderr.strip()[:500]}
 
-
 @mcp.tool()
 def pg_fk_map(table: str = None) -> Any:
     """Foreign-key join map: for each table (or one table), which columns
@@ -263,7 +358,6 @@ def pg_fk_map(table: str = None) -> Any:
                           capture_output=True, text=True, timeout=60)
     return json.loads(proc.stdout) if proc.stdout.strip() else {
         "error": proc.stderr.strip()[:500]}
-
 
 @mcp.tool()
 def pg_query(sql: str, limit: int = 1000, write: bool = False,
@@ -288,7 +382,6 @@ def pg_query(sql: str, limit: int = 1000, write: bool = False,
     return json.loads(proc.stdout) if proc.stdout.strip() else {
         "error": proc.stderr.strip()[:500]}
 
-
 @mcp.tool()
 def cron_create(name: str, schedule: str, command: str, env: list[str] = None,
                 dir: str = None, timeout: int = 300, notes: str = None) -> Dict[str, Any]:
@@ -309,7 +402,6 @@ def cron_create(name: str, schedule: str, command: str, env: list[str] = None,
         cmd += ["--notes", notes]
     return _cron_run(*cmd)
 
-
 @mcp.tool()
 def cron_list(include_disabled: bool = True) -> Dict[str, Any]:
     """List cron jobs (disabled included by default). Returns jobs with CST
@@ -319,37 +411,31 @@ def cron_list(include_disabled: bool = True) -> Dict[str, Any]:
         cmd.append("--all")
     return _cron_run(*cmd)
 
-
 @mcp.tool()
 def cron_enable(name: str) -> Dict[str, Any]:
     """Enable a cron job so the daemon will fire it on schedule."""
     return _cron_run("enable", name)
-
 
 @mcp.tool()
 def cron_disable(name: str) -> Dict[str, Any]:
     """Disable a cron job (kept in the DB, not fired)."""
     return _cron_run("disable", name)
 
-
 @mcp.tool()
 def cron_run(name: str) -> Dict[str, Any]:
     """Trigger a cron job immediately (recorded in cron_job_runs)."""
     return _cron_run("run", name)
-
 
 @mcp.tool()
 def cron_remove(name: str) -> Dict[str, Any]:
     """Delete a cron job and its run history."""
     return _cron_run("remove", name)
 
-
 @mcp.tool()
 def cron_status() -> Dict[str, Any]:
     """Daemon liveness (pid/log) plus per-job summary and the scheduler
     timezone (America/Chicago)."""
     return _cron_run("status")
-
 
 def _cron_run(*args: str) -> Dict[str, Any]:
     """Run the cron_tool CLI and parse its JSON output."""
@@ -361,7 +447,6 @@ def _cron_run(*args: str) -> Dict[str, Any]:
         except Exception:
             raise RuntimeError(f"cron_tool failed: {proc.stderr.strip()[:500]}")
     return json.loads(proc.stdout)
-
 
 @mcp.tool()
 def get_vram_usage() -> Dict[str, Any]:
@@ -420,7 +505,6 @@ def _resolve_sandbox_path(path_str: str) -> Path:
         raise PermissionError(f"Access denied outside {SANDBOX_ROOT}: {path_str}")
     return resolved
 
-
 @mcp.tool()
 def read_file(file_path: str, offset: int = 1, limit: int = 200) -> str:
     """Read lines from a file in /ai-platform (1-indexed offset, capped limit)."""
@@ -439,7 +523,6 @@ def read_file(file_path: str, offset: int = 1, limit: int = 200) -> str:
     header = f"File: {target} (lines {start_idx + 1}-{start_idx + len(slice_lines)} of {len(lines)})"
     return header + "\n" + "\n".join(numbered)
 
-
 @mcp.tool()
 def write_file(file_path: str, content: str) -> str:
     """Create or overwrite a file in /ai-platform."""
@@ -447,7 +530,6 @@ def write_file(file_path: str, content: str) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"Successfully wrote {len(content)} bytes to {target}"
-
 
 @mcp.tool()
 def edit_file(file_path: str, old_string: str, new_string: str) -> str:
@@ -466,7 +548,6 @@ def edit_file(file_path: str, old_string: str, new_string: str) -> str:
     updated = text.replace(old_string, new_string, 1)
     target.write_text(updated, encoding="utf-8")
     return f"Successfully edited {target}"
-
 
 @mcp.tool()
 def file_glob_search(pattern: str, path: str = "/ai-platform") -> list[str]:
@@ -487,7 +568,6 @@ def file_glob_search(pattern: str, path: str = "/ai-platform") -> list[str]:
                 if len(matches) >= 500:
                     return matches
     return sorted(matches)
-
 
 @mcp.tool()
 def grep_search(
@@ -530,7 +610,6 @@ def grep_search(
                     return results
     return results
 
-
 @mcp.tool()
 async def exec_shell_command(
     command: str,
@@ -561,7 +640,6 @@ async def exec_shell_command(
         "stdout": stdout_b.decode("utf-8", errors="replace")[:16000],
         "stderr": stderr_b.decode("utf-8", errors="replace")[:8000],
     }
-
 
 @mcp.tool()
 def get_info() -> dict[str, Any]:

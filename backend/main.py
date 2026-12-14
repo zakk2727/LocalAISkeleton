@@ -5,6 +5,7 @@ import os
 import re
 import time
 import uuid
+import sys
 from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
@@ -27,6 +28,15 @@ from metrics_router import router as metrics_router
 from processor.processor import ContextProcessor
 from upload_router import router as upload_router
 
+_TOOLS_DIR = Path("/ai-platform/tools")
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+from tools.knowledge_memory import index_agent_turn
+
+# Caps concurrent bge-m3 embedding requests to avoid saturating CPU threads on port 8082
+_QDRANT_INDEX_SEM = asyncio.Semaphore(2)
+
 SYSTEM_PROMPT_PATH = Path("/ai-platform/prompts/SYSTEM_PROMPT.md")
 
 TTS_BASE_URL = os.getenv("TTS_BASE_URL", "http://aria-tts-engine:8880")
@@ -34,7 +44,7 @@ TTS_VOICE = os.getenv("TTS_VOICE", "bf_isabella")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _MARKDOWN_CLEAN_RE = re.compile(r"[*`#_~>|]+")
 
-compactor = ContextCompactor(default_max_ctx=43776)
+compactor = ContextCompactor(default_max_ctx=131072)
 mcp_manager = MCPToolManager()
 
 @asynccontextmanager
@@ -55,7 +65,7 @@ app.include_router(metrics_router)
 app.include_router(upload_router)
 
 # Initialize the processor
-processor = ContextProcessor()
+processor = ContextProcessor(max_tokens=131072)
 
 def load_aria_system_prompt() -> str:
     if SYSTEM_PROMPT_PATH.exists():
@@ -462,6 +472,38 @@ class AgentSession:
     async def emit_metadata(self):
         self.schedule_metadata_emit(include_active_draft=False)
 
+    async def _index_turn_to_qdrant(
+        self,
+        msg_id: str,
+        role: str,
+        content: str,
+        turn_seq: int,
+        reasoning: Optional[str] = None,
+        tool_calls: Optional[List[Dict]] = None,
+        tool_name: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> None:
+        """Background worker that embeds and upserts a turn into Qdrant `agent_memory`."""
+        try:
+            async with _QDRANT_INDEX_SEM:
+                await index_agent_turn(
+                    msg_id=msg_id,
+                    session_id=self.session_id,
+                    role=role,
+                    content=content,
+                    turn_seq=turn_seq,
+                    user_id=self.user_id,
+                    agent_role="aria_core",
+                    model=model,
+                    reasoning=reasoning,
+                    tool_calls=tool_calls,
+                    tool_name=tool_name,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[ARIA] Background Qdrant turn index skipped ({msg_id[:8]}): {exc}")
+
     async def record_turn(
         self,
         role: str,
@@ -478,7 +520,7 @@ class AgentSession:
         msg_id = str(uuid.uuid4())
         parent_id = self.last_msg_id
         try:
-            await ConversationStore.append_turn(
+            turn_seq = await ConversationStore.append_turn(
                 session_id=self.session_id,
                 role=role,
                 content=content,
@@ -494,10 +536,25 @@ class AgentSession:
                 conversation_name=conversation_name,
             )
             self.last_msg_id = msg_id
+
+            # Fire-and-forget episodic indexing for user, assistant, and tool turns
+            if role in ("user", "assistant", "tool") and (content or tool_calls):
+                self.spawn_background_task(
+                    self._index_turn_to_qdrant(
+                        msg_id=msg_id,
+                        role=role,
+                        content=content or "",
+                        turn_seq=turn_seq if isinstance(turn_seq, int) else len(self.history),
+                        reasoning=reasoning,
+                        tool_calls=tool_calls,
+                        tool_name=tool_name,
+                        model=model,
+                    ),
+                    label=f"qdrant-index:{msg_id[:8]}",
+                )
         except Exception as exc:
             print(f"[ARIA] Failed to persist turn: {exc}")
         return msg_id
-
       
     async def enqueue_event(self, event: Dict):
         await self.inbox.put(event)
@@ -860,6 +917,7 @@ class AgentSession:
                         role="tool",
                         content=tool_result_str,
                         tool_call_id=tc_id,
+                        tool_name=t_name,
                     )
 
                 self.schedule_metadata_emit(include_active_draft=False)
