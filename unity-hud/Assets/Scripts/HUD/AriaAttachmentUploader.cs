@@ -182,7 +182,6 @@ namespace ARIA.HUD
             _badgeContainer.SetActive(false);
         }
 
-
         private void BuildCustomFileBrowserModal()
         {
             // Full-screen dim backdrop so clicks outside don't accidentally swipe the 3D room

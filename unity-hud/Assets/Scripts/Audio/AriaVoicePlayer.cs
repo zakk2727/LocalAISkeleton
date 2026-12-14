@@ -55,6 +55,7 @@ namespace ARIA.HUD
             }
             _wasPlayingLastFrame = active;
         }
+
         public void EnqueueBase64Pcm16(string base64Data, int sampleRate)
         {
             if (muteVoice || string.IsNullOrEmpty(base64Data)) return;

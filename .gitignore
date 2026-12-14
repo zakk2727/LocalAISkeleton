@@ -25,6 +25,7 @@ prompts/SYSTEM_PROMPT.md
 data/archive/*
 data/conversation_attachments/*
 data/knowledge_base/*
+data/heretic-master/*
 !data/**/.gitkeep
 
 # Logs & Scratchpad

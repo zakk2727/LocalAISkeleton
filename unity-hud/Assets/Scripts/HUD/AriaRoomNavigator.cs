@@ -78,7 +78,6 @@ namespace ARIA.HUD
             }
         }
 
-
         private void HandleKeyboardShortcuts()
         {
             if (Keyboard.current == null) return;

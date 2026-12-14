@@ -113,6 +113,7 @@ namespace ARIA.HUD
             //ActiveSessionId = PlayerPrefs.GetString("aria_session_id", Guid.NewGuid().ToString());
             StartCoroutine(FetchModelsRoutine());
             StartCoroutine(FetchConversationsRoutine());
+            ToggleZenMode();
         }
 
         private void Update()
@@ -572,7 +573,6 @@ namespace ARIA.HUD
                 yield return new WaitForSeconds(2.0f);
             }
         }
-
         public IEnumerator FetchModelsRoutine()
         {
             using (UnityWebRequest req = UnityWebRequest.Get(httpBaseUrl + "/models"))
@@ -766,8 +766,7 @@ namespace ARIA.HUD
             }
         }
 
-        private void CreateAccordion(Transform parent, string title, Color textColor, System.Text.StringBuilder sourceBuffer,
-            out Button toggleBtn, out TextMeshProUGUI headerTmp, out TextMeshProUGUI bodyTmp)
+        private void CreateAccordion(Transform parent, string title, Color textColor, System.Text.StringBuilder sourceBuffer, out Button toggleBtn, out TextMeshProUGUI headerTmp, out TextMeshProUGUI bodyTmp)
         {
             // Horizontal row holding the expand/collapse bar on left + [COPY] button on right
             GameObject rowGo = new GameObject("AccordionRow", typeof(RectTransform), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
@@ -1010,8 +1009,7 @@ namespace ARIA.HUD
                 .Replace("\u2022", "-")      // •
                 .Replace("\u2014", "--")     // —
                 .Replace("\u2013", "-")      // –
-                .Replace("\u2026", "...")    // …
-                .Replace("\u2208", "");   //
+                .Replace("\u2026", "...");    // …
 
             cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"\*\*(.+?)\*\*", "<b>$1</b>");
             return cleaned;

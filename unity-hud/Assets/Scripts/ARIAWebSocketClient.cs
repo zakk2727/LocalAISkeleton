@@ -101,7 +101,6 @@ public class AriaWebSocketClient : MonoBehaviour
         }
     }
 
-
     private string EscapeJson(string s)
     {
         return s.Replace("\\", "\\\\")
