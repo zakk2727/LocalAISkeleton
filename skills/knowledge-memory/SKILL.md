@@ -54,3 +54,8 @@ Do NOT store Zakk's personal facts or hardware specs here — route those to `me
 - Keep `agent_pref_add` entries atomic: one concise rule per call.
 - Never write directly to Qdrant or the `agent_preferences` / `kb_chunks` Postgres tables via `pg_query`; always use these MCP tools.
 - When citing `kb_search` or `episodic_memory_recall` results, verify file paths or commands before executing destructive actions.
+
+## Sub-Domain Filtering & Reference Ingestion
+- **Hierarchical Filtering (`kb_search` / `kb_ingest_path`):** Always pass `domain` and, when narrowing scope, `sub_domain` (e.g., `domain="code", sub_domain="general"` or `domain="reference", sub_domain="wikipedia"`). When ingesting a directory with `sub_domain="general"`, subdirectories are auto-inferred as `sub_domain` names.
+- **Format-Aware Chunking:** `kb_ingest_path` automatically uses AST function/class boundaries for `.py`, top-level keys for `.yml`/`.yaml`/`.ini`/`.toml`, and code-fence-preserving recursive splitting for `.md`/`.txt` (default `chunk_size=900, overlap=150`).
+- **Opt-In External Ingestion:** Neither `search_wikipedia` nor `web_search` ingests into Qdrant automatically. Use `wiki_ingest_article(query, domain="reference", sub_domain="wikipedia")` (or `save_to_kb=True` on `search_wikipedia` / `web_fetch_url`) only when persisting durable reference material.

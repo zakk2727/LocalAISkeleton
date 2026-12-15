@@ -245,6 +245,9 @@ async def web_fetch_url(
     url: str,
     stealth: str = "auto",
     max_chars: int = MAX_EXTRACT_CHARS,
+    save_to_kb: bool = False,
+    domain: str = "reference",
+    sub_domain: str = "web",
 ) -> dict[str, Any]:
     """Fetch a webpage and extract clean Markdown with adaptive anti-bot escalation.
 
@@ -252,6 +255,9 @@ async def web_fetch_url(
         url: Target http/https URL.
         stealth: 'auto' (escalate only if blocked), 'off' (fast httpx only), or 'force' (start at TLS/browser stealth).
         max_chars: Maximum characters of extracted Markdown to return.
+        save_to_kb: Set True only when persisting the extracted page into the long-term Qdrant knowledge base.
+        domain: Target KB domain when save_to_kb=True (default: 'reference').
+        sub_domain: Target KB sub_domain when save_to_kb=True (default: 'web').
     """
     
     block_reason = _validate_public_url(url)
@@ -332,6 +338,31 @@ async def web_fetch_url(
     }
     if guard_warnings:
         res["security_warnings"] = guard_warnings
+        
+    if save_to_kb:
+        tools_dir = os.path.dirname(os.path.abspath(__file__))
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from knowledge_memory import kb_ingest_path
+
+        clean_for_disk, _ = sanitize_untrusted_text(markdown, source=url, wrap=False)
+        safe_sub = re.sub(r"[^a-zA-Z0-9_/-]+", "_", sub_domain).strip("_/").lower() or "web"
+        slug_base = title or urlparse(url).path.strip("/") or urlparse(url).netloc
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", slug_base).strip("_").lower()[:80] or "page"
+
+        target_dir = WEB_KB_DIR / safe_sub
+        target_dir.mkdir(parents=True, exist_ok=True)
+        md_path = target_dir / f"{slug}.md"
+        md_path.write_text(clean_for_disk + "\n", encoding="utf-8")
+
+        ingest_res = await kb_ingest_path(
+            target_path=str(md_path),
+            domain=domain,
+            sub_domain=safe_sub,
+        )
+        res["kb_saved_path"] = str(md_path)
+        res["kb_ingest"] = ingest_res
+
     return res
 
 def _normalize_result_url(raw_url: str) -> str:
