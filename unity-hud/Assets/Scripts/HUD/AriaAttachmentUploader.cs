@@ -34,7 +34,7 @@ namespace ARIA.HUD
         private static readonly HashSet<string> AllowedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             ".png", ".jpg", ".jpeg", ".webp", ".gif",
-            ".pdf", ".txt", ".md", ".csv", ".json", ".py", ".cs", ".yaml", ".yml", ".log", ".sql", ".xml"
+            ".pdf", ".txt", ".md", ".csv", ".json", ".py", ".cs", ".yaml", ".yml", ".log", ".sql", ".xml",".html", ".htm"
         };
 
         public string PendingFileName { get; private set; }
