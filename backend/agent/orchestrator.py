@@ -123,6 +123,9 @@ WORKER_BUS_TOOLS = [
 ROLE_RESTRICTED_TOOLS = {
     "search_wikipedia": {"researcher"},
     "extract_wikipedia_tables": {"researcher"},
+    "wiki_ingest_article": {"researcher"},
+    "web_search": {"researcher"},
+    "web_fetch_url": {"researcher"},
     "dump_to_tmp": {"researcher"},
     "read_file": {"researcher"},
     "write_file": {"researcher"},
@@ -132,7 +135,6 @@ ROLE_RESTRICTED_TOOLS = {
     "file_glob_search": {"researcher"},
 }
 
-
 def _parse_uuid(val: Optional[str]) -> Optional[uuid.UUID]:
     if not val:
         return None
@@ -140,7 +142,6 @@ def _parse_uuid(val: Optional[str]) -> Optional[uuid.UUID]:
         return uuid.UUID(str(val).strip())
     except (ValueError, AttributeError):
         return None
-
 
 class SubAgentOrchestrator:
     def __init__(self, session, mcp_manager: MCPToolManager):

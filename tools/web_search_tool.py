@@ -58,11 +58,7 @@ _BLOCKED_HOSTS = frozenset({
     "aria-ui-frontend",
 })
 
-def _is_non_public_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
+def _is_non_public_ip(ip: ipaddress._BaseAddress) -> bool:
     return (
         ip.is_private
         or ip.is_loopback
@@ -85,17 +81,24 @@ def _validate_public_url(url: str) -> Optional[str]:
     if host in _BLOCKED_HOSTS or "." not in host or host.endswith((".local", ".internal", ".localhost")):
         return f"Blocked internal or local hostname: '{host}'."
 
-    # Check literal IP addresses directly
+    # 1. If host is a literal IP address, validate it directly
     try:
-        if _is_non_public_ip(host):
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_non_public_ip(literal_ip):
             return f"Blocked non-public IP address: '{host}'."
         return None
-    except ValueError:
-        pass
 
-    # Resolve DNS and verify every A/AAAA record is a public routable IP
+    # 2. Otherwise resolve DNS and verify every A/AAAA record is a public routable IP
     try:
-        addr_infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+        addr_infos = socket.getaddrinfo(
+            host,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            proto=socket.IPPROTO_TCP,
+        )
     except socket.gaierror:
         return f"Could not resolve hostname: '{host}'."
 
@@ -103,11 +106,16 @@ def _validate_public_url(url: str) -> Optional[str]:
         return f"No DNS records found for hostname: '{host}'."
 
     for info in addr_infos:
-        resolved_ip = info[4][0]
+        resolved_str = info[4][0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_str)
+        except ValueError:
+            return f"Invalid resolved IP '{resolved_str}' for '{host}'."
         if _is_non_public_ip(resolved_ip):
-            return f"Blocked hostname '{host}' resolving to non-public IP '{resolved_ip}'."
+            return f"Blocked hostname '{host}' resolving to non-public IP '{resolved_str}'."
 
     return None
+
 
 def _is_blocked_response(status_code: int, html: str) -> bool:
     if status_code in (401, 403, 406, 429, 503):

@@ -566,9 +566,11 @@ class AgentSession:
         """
         if self.state != SessionState.IDLE or not self.history:
             return
-
+        
         async with self.history_lock:
-            probe_history = list(self.history) + [
+            sys_prompt = load_aria_system_prompt()
+            non_sys = [m for m in self.history if m.get("role") != "system"]
+            probe_history = [{"role": "system", "content": sys_prompt}] + non_sys + [
                 {
                     "role": "user",
                     "content": (
@@ -578,7 +580,7 @@ class AgentSession:
                     ),
                 }
             ]
-
+            
         chunks: List[str] = []
         try:
             async for event in Adapter.call_llm_events(model_name, probe_history, tools=None):
@@ -681,9 +683,20 @@ class AgentSession:
         try:
             for _ in range(max_passes):
                 slot_ctx_limit = await Adapter.get_slot_ctx_size(model_name)
-
+                
                 async with self.history_lock:
                     sys_prompt = load_aria_system_prompt()
+                    self.history, compact_stats = await compactor.compact_if_needed(
+                        session_id=self.session_id,
+                        history=self.history,
+                        model_name=model_name,
+                        max_ctx=slot_ctx_limit,
+                        user_id=self.user_id,
+                    )
+                    non_sys = [m for m in self.history if m.get("role") != "system"]
+                    self.history = [{"role": "system", "content": sys_prompt}] + non_sys
+                    messages_snapshot = list(self.history)
+
                     if not self.history or self.history[0].get("role") != "system":
                         self.history.insert(0, {"role": "system", "content": sys_prompt})
                         await self.record_turn(
@@ -691,14 +704,6 @@ class AgentSession:
                             )
                     else:
                         self.history[0]["content"] = sys_prompt
-
-                    self.history, compact_stats = await compactor.compact_if_needed(session_id=self.session_id,
-                        history=self.history, 
-                        model_name=model_name,
-                        max_ctx=slot_ctx_limit,
-                        user_id=self.user_id,
-                    )
-                    messages_snapshot = list(self.history)
                     
                 if compact_stats:
                     await self.emit(
@@ -742,23 +747,24 @@ class AgentSession:
                     if ev_type == "stream_started":
                         self.active_completion_id = event.get("completion_id")
 
-                    elif ev_type == "reasoning_chunk":
+                    elif ev_type == "reasoning":
                         chunk = event.get("chunk", "")
                         reasoning_chunks.append(chunk)
                         self.active_draft["reasoning"] += chunk
-                        await self.emit("reasoning_chunk", content=event["chunk"])
+                        await self.emit("reasoning_chunk", chunk=chunk)
                         token_tick += 1
                         if token_tick % 25 == 0:
                             self.schedule_metadata_emit(include_active_draft=True)
 
-                    elif ev_type == "content_chunk":
+                    elif ev_type == "content":
                         chunk = event.get("chunk", "")
-                        assistant_chunks += chunk
+                        assistant_chunks.append(chunk)
                         self.active_draft["content"] += chunk
-                        await self.emit("content_chunk", content=event["chunk"])
+                        await self.emit("content_chunk", chunk=chunk)
                         token_tick += 1
                         if token_tick % 25 == 0:
                             self.schedule_metadata_emit(include_active_draft=True)
+
                             
                         if self.tts_enabled and not tool_calls:
                             pending_tts_chunks.append(chunk)
