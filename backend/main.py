@@ -1274,7 +1274,7 @@ async def websocket_endpoint(
         """Periodically checks if ARIA should chime in naturally during idle pauses."""
         try:
             while True:
-                await asyncio.sleep(30)
+                await asyncio.sleep()
                 idle_seconds = time.monotonic() - session.last_activity_ts
                 if (
                     session.state == SessionState.IDLE
