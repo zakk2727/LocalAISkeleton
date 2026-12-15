@@ -8,6 +8,8 @@ from dotenv import load_dotenv
 import csv
 from datetime import datetime, timezone
 
+from prompt_guard import sanitize_untrusted_text, strip_hidden_html
+
 # Anchor to the canonical .env regardless of CWD (utils/ -> /ai-platform/).
 _ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 load_dotenv(_ENV_PATH)
@@ -17,6 +19,12 @@ KIWIX_URL = os.getenv("KIWIX_URL").rstrip("/")
 WIKI_API_URL = "https://en.wikipedia.org/w/api.php"
 WIKI_REST_URL = "https://en.wikipedia.org/api/rest_v1/page/summary"
 TABLE_EXPORT_DIR = os.getenv("WIKI_TABLE_EXPORT_DIR", "/ai-platform/workspace/tmp")
+
+import sys
+from pathlib import Path
+from typing import Any
+
+WIKI_KB_DIR = Path(os.getenv("WIKI_KB_DIR", "/ai-platform/data/knowledge_base"))
 
 MAX_CHARS = 2200
 CACHE_MAX_SIZE = 128
@@ -31,13 +39,11 @@ def _cache_get(key: tuple[str, str]) -> str | None:
     _cache.move_to_end(key)
     return _cache[key]
 
-
 def _cache_set(key: tuple[str, str], value: str) -> None:
     _cache[key] = value
     _cache.move_to_end(key)
     if len(_cache) > CACHE_MAX_SIZE:
         _cache.popitem(last=False)
-
 
 def _clean_text(text: str, max_chars: int = MAX_CHARS) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
@@ -84,13 +90,11 @@ def _extract_infobox_fields(soup) -> list[str]:
             fields.append(f"{label_text}: {value}")
     return fields
 
-
 def _format_infobox(fields: list[str] | None) -> str:
     if not fields:
         return ""
     lines = [f"- {f}" for f in fields[:12]]
     return "\n\nInfobox:\n" + "\n".join(lines)
-
 
 def _extract_section_from_html(
     html: str,
@@ -159,12 +163,10 @@ def _extract_section_from_html(
         + _format_footer(None, other_titles)
     )
 
-
 def _assert_not_main_page(resp: httpx.Response) -> None:
     final_url = str(resp.url)
     if "Main_Page" in final_url or resp.url.host == "www.wikipedia.org":
         raise httpx.RequestError("Wikipedia request redirected to Main_Page.")
-
 
 async def _fetch_online(
     client: httpx.AsyncClient, query: str, section: str | None, limit: int
@@ -238,7 +240,6 @@ async def _fetch_online(
     content = _extract_section_from_html(html, section, other_titles)
     return f"[Source: Live Wikipedia - {title} ({section})]\n{content}"
 
-
 async def _get_kiwix_book(client: httpx.AsyncClient) -> str | None:
     global _kiwix_book_name
     if _kiwix_book_name:
@@ -258,7 +259,6 @@ async def _get_kiwix_book(client: httpx.AsyncClient) -> str | None:
                 _kiwix_book_name = parts[1]
                 return _kiwix_book_name
     return None
-
 
 async def _fetch_offline(
     client: httpx.AsyncClient, query: str, section: str | None, limit: int
@@ -331,11 +331,14 @@ async def _fetch_offline(
     label = f"{title} ({section})" if section else title
     return f"[Source: Offline Kiwix - {label}]\n{content}"
 
-
 async def search_wikipedia(
-    query: str, section: str | None = None, limit: int = 3
+    query: str,
+    section: str | None = None,
+    limit: int = 3,
+    save_to_kb: bool = False,
+    sub_domain: str = "wikipedia",
 ) -> str:
-    """Search English Wikipedia for an article summary and top matching candidates, or pass a section name to read a specific heading."""
+    """Search English Wikipedia for an article summary and top matching candidates, or pass a section name to read a specific heading. Set save_to_kb=True only when persisting the full article into the long-term knowledge base."""
     clamped_limit = max(1, min(limit, 5))
     cache_key = (
         query.strip().lower(),
@@ -343,31 +346,42 @@ async def search_wikipedia(
         clamped_limit,
     )
     cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
 
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json",
-    }
-    
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
-        try:
-            result = await _fetch_online(client, query, section, clamped_limit)
-        except (httpx.RequestError, httpx.HTTPStatusError, ValueError, KeyError):
-    
+    if cached is not None:
+        result = cached
+    else:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        }
+        async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
             try:
-                result = await _fetch_offline(
-                client, query, section, clamped_limit
-                )
-            except (httpx.RequestError, httpx.HTTPStatusError):
-                return (
-            "Error: Both live Wikipedia and local Kiwix fallback are"
-            " unavailable."
+                result = await _fetch_online(client, query, section, clamped_limit)
+            except (httpx.RequestError, httpx.HTTPStatusError, ValueError, KeyError):
+                try:
+                    result = await _fetch_offline(client, query, section, clamped_limit)
+                except (httpx.RequestError, httpx.HTTPStatusError):
+                    return "Error: Both live Wikipedia and local Kiwix fallback are unavailable."
+            if not result.startswith("Error:"):
+                _cache_set(cache_key, result)
+
+    if save_to_kb and not result.startswith("Error:"):
+        ingest = await wiki_ingest_article(query=query, domain="reference", sub_domain=sub_domain)
+        if ingest.get("status") == "ok":
+            kb_info = ingest.get("kb_ingest", {})
+            result += (
+                f"\n\n[KB Saved: '{ingest['title']}' -> `{ingest['saved_path']}` "
+                f"(domain='reference', sub_domain='{sub_domain}', chunks_ingested={kb_info.get('chunks_ingested', 0)})]"
             )
-        if not result.startswith("Error:"):
-            _cache_set(cache_key, result)
-    return result
+        else:
+            result += f"\n\n[KB Save Warning: {ingest.get('error')}]"
+
+    guarded_result, _ = sanitize_untrusted_text(
+        result,
+        source=f"wikipedia:{query}",
+        wrap=True,
+    )
+    return guarded_result
 
 async def _fetch_article_html(
     client: httpx.AsyncClient, query: str
@@ -460,7 +474,6 @@ async def _fetch_article_html(
     article_resp = await client.get(article_url, timeout=5.0)
     article_resp.raise_for_status()
     return "Offline Kiwix", chosen.get_text(strip=True), article_resp.text
-
 
 def _parse_html_tables(
     html: str, section: str | None = None
@@ -572,7 +585,6 @@ def _parse_html_tables(
 
     return extracted
 
-
 async def extract_wikipedia_tables(
     query: str,
     section: str | None = None,
@@ -648,3 +660,106 @@ async def extract_wikipedia_tables(
         "Use file/analyst tools to inspect or query the saved file(s) without loading full tables into chat context."
     )
     return "\n".join(summary_lines)
+
+def _html_to_clean_markdown(title: str, source: str, html: str) -> str:
+    """Convert Wikipedia article HTML into structured Markdown for KB ingestion."""
+    soup = BeautifulSoup(html, "html.parser")
+    strip_hidden_html(soup)
+    infobox_fields = _extract_infobox_fields(soup)
+
+    for tag in soup(["script", "style", "nav", "header", "footer", "table", "sup"]):
+        tag.decompose()
+
+    # Remove non-content edit links and reference/external-link clutter
+    for edit in soup.select(".mw-editsection"):
+        edit.decompose()
+
+    skip_sections = {"references", "external links", "further reading", "see also", "notes", "bibliography"}
+    lines: list[str] = [
+        f"# {title}",
+        f"*Source: {source} | Ingested: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}*",
+        "",
+    ]
+
+    if infobox_fields:
+        lines.append("## Quick Facts")
+        for field in infobox_fields[:15]:
+            lines.append(f"- {field}")
+        lines.append("")
+
+    skipping = False
+    for elem in soup.find_all(["h2", "h3", "p", "li"]):
+        if elem.name in ("h2", "h3"):
+            heading_txt = re.sub(r"\s+", " ", elem.get_text(" ", strip=True)).strip()
+            if not heading_txt or heading_txt.lower() == "contents":
+                continue
+            if heading_txt.lower() in skip_sections:
+                skipping = True
+                continue
+            if elem.name == "h2":
+                skipping = False
+            elif skipping:
+                continue
+
+            prefix = "##" if elem.name == "h2" else "###"
+            lines.append(f"\n{prefix} {heading_txt}\n")
+        elif not skipping:
+            txt = re.sub(r"\s+", " ", elem.get_text(" ", strip=True)).strip()
+            if not txt:
+                continue
+            if elem.name == "li":
+                lines.append(f"- {txt}")
+            else:
+                lines.append(txt)
+                lines.append("")
+
+    raw_md = "\n".join(lines).strip() + "\n"
+    clean_md, _ = sanitize_untrusted_text(raw_md, source=f"wikipedia:{title}", wrap=False)
+    return clean_md + "\n"
+
+
+async def wiki_ingest_article(
+    query: str,
+    domain: str = "reference",
+    sub_domain: str = "wikipedia",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Fetch a full English Wikipedia article (online or offline Kiwix), save it as clean Markdown under /ai-platform/data/knowledge_base/, and ingest it into Qdrant/Postgres."""
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from knowledge_memory import kb_ingest_path
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    }
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
+        try:
+            source, title, html = await _fetch_article_html(client, query)
+        except Exception as exc:
+            return {"status": "error", "error": f"Failed to fetch '{query}': {exc}"}
+
+    md_content = _html_to_clean_markdown(title, source, html)
+    safe_sub = re.sub(r"[^a-zA-Z0-9_/-]+", "_", sub_domain).strip("_/").lower() or "wikipedia"
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_").lower()[:80] or "article"
+
+    target_dir = WIKI_KB_DIR / safe_sub
+    target_dir.mkdir(parents=True, exist_ok=True)
+    md_path = target_dir / f"{slug}.md"
+    md_path.write_text(md_content, encoding="utf-8")
+
+    ingest_res = await kb_ingest_path(
+        target_path=str(md_path),
+        domain=domain,
+        sub_domain=safe_sub,
+        force=force,
+    )
+    return {
+        "status": "ok",
+        "title": title,
+        "source": source,
+        "saved_path": str(md_path),
+        "chars": len(md_content),
+        "kb_ingest": ingest_res,
+    }

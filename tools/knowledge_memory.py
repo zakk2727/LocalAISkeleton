@@ -13,6 +13,7 @@ Vector Pipeline:
 """
 import argparse
 import asyncio
+import ast
 import hashlib
 import json
 import math
@@ -262,6 +263,7 @@ def _pg_init_cur(cur) -> None:
         )""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_ap_agent_cat ON agent_preferences(agent_id, category)")
 
+    # In _pg_init_cur(cur):
     cur.execute("""
         CREATE TABLE IF NOT EXISTS kb_chunks (
             id BIGSERIAL PRIMARY KEY,
@@ -270,14 +272,24 @@ def _pg_init_cur(cur) -> None:
             section_title TEXT,
             chunk_index INT NOT NULL,
             domain TEXT NOT NULL DEFAULT 'general',
+            sub_domain TEXT NOT NULL DEFAULT 'general',
             content TEXT NOT NULL,
             content_hash TEXT NOT NULL,
             qdrant_id TEXT NOT NULL,
             ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             UNIQUE (source_path, chunk_index)
         )""")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_kb_domain ON kb_chunks(domain)")
-
+    # Safe idempotent migration for existing table:
+    cur.execute("""
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'kb_chunks' AND column_name = 'sub_domain'
+            ) THEN
+                ALTER TABLE kb_chunks ADD COLUMN sub_domain TEXT NOT NULL DEFAULT 'general';
+            END IF;
+        END $$""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_kb_domain_sub ON kb_chunks(domain, sub_domain)")
 
 async def async_init() -> dict[str, Any]:
     with pg_session() as cur:
@@ -302,7 +314,14 @@ async def async_init() -> dict[str, Any]:
         ),
         cols["knowledge_base"]: await _ensure_hybrid_collection(
             cols["knowledge_base"],
-            [("domain", "keyword"), ("doc_id", "keyword"), ("source_path", "keyword")],),}
+            [
+                ("domain", "keyword"),
+                ("sub_domain", "keyword"),
+                ("doc_id", "keyword"),
+                ("source_path", "keyword"),
+            ],
+        ),
+        }
     
     return res
 
@@ -485,20 +504,278 @@ async def episodic_memory_recall(
 
 # ---------- 3. Static Knowledge Base API ----------
 
-def _chunk_markdown_or_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> list[dict[str, Any]]:
-    """Heading-aware splitter that preserves section titles across chunks."""
+_FENCED_BLOCK_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
+_YAML_TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$")
+_INI_SECTION_RE = re.compile(r"^\[([^\]]+)\]\s*(?:#.*)?$")
+
+
+def _split_lines_with_overlap(
+    text: str,
+    chunk_size: int = 900,
+    overlap: int = 150,
+) -> list[str]:
+    """Split text cleanly along line boundaries while maintaining line overlap."""
+    lines = text.splitlines()
+    if not lines:
+        return []
+
+    pieces: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+
+    for line in lines:
+        # Hard-wrap single ultra-long lines (e.g., minified JSON/base64)
+        if len(line) > chunk_size:
+            if cur:
+                pieces.append("\n".join(cur).strip())
+                cur = []
+                cur_len = 0
+            step = max(1, chunk_size - overlap)
+            for i in range(0, len(line), step):
+                part = line[i : i + chunk_size].strip()
+                if part:
+                    pieces.append(part)
+            continue
+
+        added = len(line) + (1 if cur else 0)
+        if cur and cur_len + added > chunk_size:
+            pieces.append("\n".join(cur).strip())
+            # Retain trailing lines up to `overlap` chars for continuity
+            ov_lines: list[str] = []
+            ov_len = 0
+            for prev in reversed(cur):
+                prev_added = len(prev) + (1 if ov_lines else 0)
+                if ov_len + prev_added > overlap:
+                    break
+                ov_lines.append(prev)
+                ov_len += prev_added
+            cur = list(reversed(ov_lines))
+            cur_len = ov_len
+
+        cur.append(line)
+        cur_len += len(line) + (1 if len(cur) > 1 else 0)
+
+    if cur:
+        tail = "\n".join(cur).strip()
+        if tail:
+            pieces.append(tail)
+    return pieces
+
+def _recursive_split_text(
+    text: str,
+    chunk_size: int = 900,
+    overlap: int = 150,
+    separators: tuple[str, ...] = ("\n\n", "\n", ". ", " "),
+) -> list[str]:
+    """Recursively split prose/docs along natural boundaries, keeping code fences intact."""
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= chunk_size:
+        return [text]
+
+    # Protect fenced code blocks when splitting markdown/prose
+    if "```" in text or "~~~" in text:
+        segments = [s for s in _FENCED_BLOCK_RE.split(text) if s and s.strip()]
+        if len(segments) > 1:
+            merged: list[str] = []
+            buf = ""
+            for seg in segments:
+                seg_clean = seg.strip()
+                is_fence = seg_clean.startswith(("```", "~~~"))
+                if len(seg_clean) > chunk_size:
+                    if buf:
+                        merged.append(buf.strip())
+                        buf = ""
+                    merged.extend(_split_lines_with_overlap(seg_clean, chunk_size, overlap))
+                    continue
+
+                candidate = f"{buf}\n\n{seg_clean}".strip() if buf else seg_clean
+                if len(candidate) <= chunk_size:
+                    buf = candidate
+                else:
+                    if buf:
+                        merged.append(buf.strip())
+                    buf = seg_clean
+            if buf:
+                merged.append(buf.strip())
+            return merged
+
+    sep = next((s for s in separators if s in text), None)
+    if sep is None:
+        return _split_lines_with_overlap(text, chunk_size, overlap)
+
+    if sep == "\n":
+        return _split_lines_with_overlap(text, chunk_size, overlap)
+
+    parts = [p.strip() for p in text.split(sep) if p.strip()]
+    out: list[str] = []
+    cur = ""
+    next_seps = separators[separators.index(sep) + 1 :]
+
+    for part in parts:
+        if len(part) > chunk_size:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.extend(_recursive_split_text(part, chunk_size, overlap, next_seps))
+            continue
+
+        candidate = f"{cur}{sep}{part}".strip() if cur else part
+        if len(candidate) <= chunk_size:
+            cur = candidate
+        else:
+            if cur:
+                out.append(cur)
+            # Carry trailing overlap tail into next chunk
+            tail = cur[-overlap:].strip() if overlap > 0 and len(cur) > overlap else ""
+            if tail and len(tail) + len(sep) + len(part) <= chunk_size:
+                cur = f"{tail}{sep}{part}".strip()
+            else:
+                cur = part
+
+    if cur:
+        out.append(cur)
+    return out
+
+def _chunk_python_ast(
+    text: str,
+    chunk_size: int = 900,
+    overlap: int = 150,
+) -> list[dict[str, Any]]:
+    """AST-aware Python splitter preserving class/function definitions and decorators."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return _chunk_markdown_recursive(text, chunk_size=chunk_size, overlap=overlap)
+
+    lines = text.splitlines()
+    if not lines:
+        return []
+
+    spans: list[tuple[int, int, str]] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start_line = node.lineno
+            if getattr(node, "decorator_list", None):
+                start_line = min(d.lineno for d in node.decorator_list)
+            end_line = getattr(node, "end_lineno", None) or node.lineno
+            kind = "class" if isinstance(node, ast.ClassDef) else "def"
+            spans.append((start_line, end_line, f"{kind} {node.name}"))
+
+    if not spans:
+        return _chunk_markdown_recursive(text, chunk_size=chunk_size, overlap=overlap)
+
+    blocks: list[tuple[str, str]] = []
+    cursor = 1
+
+    for start_line, end_line, label in spans:
+        if cursor < start_line:
+            gap = "\n".join(lines[cursor - 1 : start_line - 1]).strip()
+            if gap:
+                blocks.append(("module-level", gap))
+        body_txt = "\n".join(lines[start_line - 1 : end_line]).strip()
+        if body_txt:
+            blocks.append((label, body_txt))
+        cursor = end_line + 1
+
+    if cursor <= len(lines):
+        tail = "\n".join(lines[cursor - 1 :]).strip()
+        if tail:
+            blocks.append(("module-level", tail))
+
+    chunks: list[dict[str, Any]] = []
+    for title, block_txt in blocks:
+        if len(block_txt) <= chunk_size:
+            chunks.append({"section_title": title, "text": block_txt})
+        else:
+            for idx, piece in enumerate(
+                _split_lines_with_overlap(block_txt, chunk_size=chunk_size, overlap=overlap),
+                start=1,
+            ):
+                sec_name = title if idx == 1 else f"{title} (part {idx})"
+                chunks.append({"section_title": sec_name, "text": piece})
+    return chunks
+
+def _chunk_yaml_or_ini(
+    text: str,
+    ext: str,
+    chunk_size: int = 900,
+    overlap: int = 150,
+) -> list[dict[str, Any]]:
+    """Split YAML on unindented top-level keys and INI/TOML on [section] headers."""
+    lines = text.splitlines()
+    sections: list[tuple[str, list[str]]] = []
+    current_title = "Header"
+    buf: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped in ("---", "..."):
+            continue
+
+        new_title: Optional[str] = None
+        if ext in (".yml", ".yaml"):
+            if line and not line[0].isspace() and not line.startswith("#"):
+                m = _YAML_TOP_KEY_RE.match(line)
+                if m:
+                    new_title = m.group(1)
+        else:
+            m = _INI_SECTION_RE.match(stripped)
+            if m:
+                new_title = m.group(1)
+
+        if new_title:
+            if buf and any(x.strip() for x in buf):
+                sections.append((current_title, buf))
+            current_title = new_title
+            buf = [line]
+        else:
+            buf.append(line)
+
+    if buf and any(x.strip() for x in buf):
+        sections.append((current_title, buf))
+
+    chunks: list[dict[str, Any]] = []
+    for title, sec_lines in sections:
+        sec_text = "\n".join(sec_lines).strip()
+        if not sec_text:
+            continue
+        if len(sec_text) <= chunk_size:
+            chunks.append({"section_title": title, "text": sec_text})
+        else:
+            for idx, piece in enumerate(
+                _split_lines_with_overlap(sec_text, chunk_size=chunk_size, overlap=overlap),
+                start=1,
+            ):
+                sec_name = title if idx == 1 else f"{title} (part {idx})"
+                chunks.append({"section_title": sec_name, "text": piece})
+    return chunks
+
+def _chunk_markdown_recursive(
+    text: str,
+    chunk_size: int = 900,
+    overlap: int = 150,
+) -> list[dict[str, Any]]:
+    """Heading-aware splitter with code-fence protection and recursive paragraph fallback."""
     lines = text.splitlines()
     sections: list[tuple[str, list[str]]] = []
     current_title = "Overview"
     buf: list[str] = []
+    in_fence = False
 
     for line in lines:
-        if line.startswith(("# ", "## ", "### ")):
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+
+        if not in_fence and line.startswith(("# ", "## ", "### ")):
             if buf:
                 sections.append((current_title, buf))
                 buf = []
             current_title = line.lstrip("#").strip()
         buf.append(line)
+
     if buf:
         sections.append((current_title, buf))
 
@@ -507,26 +784,34 @@ def _chunk_markdown_or_text(text: str, chunk_size: int = 1200, overlap: int = 20
         sec_text = "\n".join(sec_lines).strip()
         if not sec_text:
             continue
-        start = 0
-        while start < len(sec_text):
-            end = min(len(sec_text), start + chunk_size)
-            slice_txt = sec_text[start:end].strip()
-            if slice_txt:
-                chunks.append({"section_title": title, "text": slice_txt})
-            if end >= len(sec_text):
-                break
-            start = max(start + 1, end - overlap)
+        for piece in _recursive_split_text(sec_text, chunk_size=chunk_size, overlap=overlap):
+            if piece:
+                chunks.append({"section_title": title, "text": piece})
     return chunks
 
+def _chunk_file_content(
+    text: str,
+    file_path: Path,
+    chunk_size: int = 900,
+    overlap: int = 150,
+) -> list[dict[str, Any]]:
+    """Dispatch chunking strategy based on file extension."""
+    ext = file_path.suffix.lower()
+    if ext == ".py":
+        return _chunk_python_ast(text, chunk_size=chunk_size, overlap=overlap)
+    if ext in (".yml", ".yaml", ".ini", ".toml"):
+        return _chunk_yaml_or_ini(text, ext=ext, chunk_size=chunk_size, overlap=overlap)
+    return _chunk_markdown_recursive(text, chunk_size=chunk_size, overlap=overlap)
 
 async def kb_ingest_path(
     target_path: str,
     domain: str = "general",
-    chunk_size: int = 1200,
-    overlap: int = 200,
+    sub_domain: str = "general",
+    chunk_size: int = 900,
+    overlap: int = 150,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Ingest a file or directory into `knowledge_base` (skips unchanged chunks via SHA-256)."""
+    """Ingest a file or directory into `knowledge_base` using format-aware chunking."""
     p = Path(target_path)
     if not p.exists():
         return {"error": f"Path does not exist: {target_path}"}
@@ -542,10 +827,16 @@ async def kb_ingest_path(
     skipped = 0
 
     for fp in files:
+        if sub_domain == "general" and p.is_dir():
+            rel_parent = fp.parent.relative_to(p)
+            effective_sub_domain = "general" if rel_parent == Path(".") else rel_parent.as_posix()
+        else:
+            effective_sub_domain = sub_domain
+
         raw_text = fp.read_text(encoding="utf-8", errors="replace")
         rel_path = str(fp)
         doc_id = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:16]
-        chunks = _chunk_markdown_or_text(raw_text, chunk_size=chunk_size, overlap=overlap)
+        chunks = _chunk_file_content(raw_text, fp, chunk_size=chunk_size, overlap=overlap)
 
         for idx, ch in enumerate(chunks):
             chunk_text = f"[{fp.name} | {ch['section_title']}]\n{ch['text']}"
@@ -570,6 +861,7 @@ async def kb_ingest_path(
                 "section_title": ch["section_title"],
                 "chunk_index": idx,
                 "domain": domain,
+                "sub_domain": effective_sub_domain,
                 "content_hash": c_hash,
                 "text": chunk_text,
                 "ingested_at": now_iso(),
@@ -580,19 +872,33 @@ async def kb_ingest_path(
                 cur.execute(
                     """
                     INSERT INTO kb_chunks
-                        (doc_id, source_path, section_title, chunk_index, domain, content, content_hash, qdrant_id, ingested_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+                        (doc_id, source_path, section_title, chunk_index, domain, sub_domain, content, content_hash, qdrant_id, ingested_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
                     ON CONFLICT (source_path, chunk_index) DO UPDATE SET
                         section_title = EXCLUDED.section_title,
                         domain = EXCLUDED.domain,
+                        sub_domain = EXCLUDED.sub_domain,
                         content = EXCLUDED.content,
                         content_hash = EXCLUDED.content_hash,
                         qdrant_id = EXCLUDED.qdrant_id,
                         ingested_at = now()
                     """,
-                    (doc_id, rel_path, ch["section_title"], idx, domain, chunk_text, c_hash, pid),
+                    (doc_id, rel_path, ch["section_title"], idx, domain, effective_sub_domain, chunk_text, c_hash, pid),
                 )
             ingested += 1
+
+        # Clean up stale trailing chunks if a re-ingested file shrank in chunk count
+        with pg_session() as cur:
+            cur.execute(
+                "DELETE FROM kb_chunks WHERE source_path=%s AND chunk_index >= %s RETURNING qdrant_id",
+                (rel_path, len(chunks)),
+            )
+            stale_ids = [r[0] for r in cur.fetchall()]
+        if stale_ids:
+            await http_json(
+                f"{CFG['qdrant']}/collections/{col}/points/delete",
+                {"wait": True, "points": stale_ids},
+            )
 
     return {
         "status": "ok",
@@ -600,18 +906,24 @@ async def kb_ingest_path(
         "chunks_ingested": ingested,
         "chunks_unchanged_skipped": skipped,
         "domain": domain,
+        "sub_domain": sub_domain,
     }
-
 
 async def kb_search(
     query: str,
     domain: Optional[str] = None,
+    sub_domain: Optional[str] = None,
     top_k: int = 6,
     candidates: int = 20,
 ) -> dict[str, Any]:
     col = CFG["collections"]["knowledge_base"]
-    filters = [{"key": "domain", "match": {"value": domain}}] if domain else None
-    raw = await q_hybrid_query(col, query, limit=candidates, must_filters=filters)
+    filters: list[dict[str, Any]] = []
+    if domain:
+        filters.append({"key": "domain", "match": {"value": domain}})
+    if sub_domain:
+        filters.append({"key": "sub_domain", "match": {"value": sub_domain}})
+
+    raw = await q_hybrid_query(col, query, limit=candidates, must_filters=filters or None)
     docs = [
         {
             "text": (p.get("payload") or {}).get("text", ""),
@@ -619,6 +931,7 @@ async def kb_search(
             "section_title": (p.get("payload") or {}).get("section_title"),
             "chunk_index": (p.get("payload") or {}).get("chunk_index"),
             "domain": (p.get("payload") or {}).get("domain"),
+            "sub_domain": (p.get("payload") or {}).get("sub_domain"),
         }
         for p in raw
     ]
@@ -746,7 +1059,6 @@ async def backfill_episodic_memory(
 
     return {"status": "ok", "collection": col, **stats}
 
-
 # ---------- CLI Entrypoint ----------
 
 async def _run_cli(args) -> Any:
@@ -760,20 +1072,14 @@ async def _run_cli(args) -> Any:
         if args.cmd == "episodic-recall":
             return await episodic_memory_recall(args.query, session_id=args.session_id, role=args.role, top_k=args.top_k)
         if args.cmd == "kb-ingest":
-            return await kb_ingest_path(args.path, domain=args.domain, force=args.force)
+            return await kb_ingest_path(args.path, domain=args.domain, sub_domain=args.sub_domain, force=args.force)
         if args.cmd == "kb-search":
-            return await kb_search(args.query, domain=args.domain, top_k=args.top_k)
+            return await kb_search(args.query, domain=args.domain, sub_domain=args.sub_domain, top_k=args.top_k)
         if args.cmd == "episodic-backfill":
-            return await backfill_episodic_memory(
-                session_id=args.session_id,
-                limit=args.limit,
-                concurrency=args.concurrency,
-                skip_existing=not args.force,
-            )
+            return await backfill_episodic_memory(session_id=args.session_id, limit=args.limit, concurrency=args.concurrency, skip_existing=not args.force,)
     finally:
         if _HTTP_CLIENT and not _HTTP_CLIENT.is_closed:
             await _HTTP_CLIENT.aclose()
-
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -801,11 +1107,13 @@ def main() -> None:
     p = sub.add_parser("kb-ingest")
     p.add_argument("path")
     p.add_argument("--domain", default="general")
+    p.add_argument("--sub-domain", default="general")
     p.add_argument("--force", action="store_true")
 
     p = sub.add_parser("kb-search")
     p.add_argument("query")
     p.add_argument("--domain", default=None)
+    p.add_argument("--sub-domain", default=None)
     p.add_argument("--top-k", type=int, default=6)
     
     p = sub.add_parser("episodic-backfill", help="Backfill historical Postgres turns into agent_memory")
@@ -822,7 +1130,6 @@ def main() -> None:
     except Exception as e:
         print(json.dumps({"error": f"{type(e).__name__}: {e}"}))
         sys.exit(1)
-
 
 if __name__ == "__main__":
     main()

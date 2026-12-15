@@ -37,9 +37,9 @@ from knowledge_memory import (
     kb_ingest_path as km_kb_ingest_path,
     kb_search as km_kb_search,
 )
-
-from wikipedia_tool import search_wikipedia, extract_wikipedia_tables
+from wikipedia_tool import search_wikipedia, extract_wikipedia_tables, wiki_ingest_article
 from conversation_insights import extract_session, resolve_session
+from web_search_tool import web_search, web_fetch_url
 
 mcp = FastMCP("ARIA-tools")
 
@@ -55,6 +55,9 @@ TMP_DIR = os.path.join(WORKSPACE_DIR, "tmp/")
 
 @mcp.tool()(search_wikipedia)
 @mcp.tool()(extract_wikipedia_tables)
+@mcp.tool()(wiki_ingest_article)
+@mcp.tool()(web_search)
+@mcp.tool()(web_fetch_url)
 
 def _memory_run(*args: str) -> dict[str, Any]:
     """Run the memory_store CLI and parse its JSON output."""
@@ -182,18 +185,21 @@ async def episodic_memory_recall(
 async def kb_ingest_path(
     target_path: str,
     domain: str = "general",
+    sub_domain: str = "general",
     chunk_size: int = 1200,
     overlap: int = 200,
     force: bool = False,
 ) -> dict[str, Any]:
     """Ingest a file or directory inside /ai-platform into the static Qdrant `knowledge_base`.
 
-    Skips unchanged chunks via SHA-256 content hashing unless force=True.
+    When target_path is a directory and sub_domain is 'general', subdirectories are
+    auto-inferred as sub_domain names. Skips unchanged chunks via SHA-256 unless force=True.
     """
     resolved = _resolve_sandbox_path(target_path)
     return await km_kb_ingest_path(
         target_path=str(resolved),
         domain=domain,
+        sub_domain=sub_domain,
         chunk_size=chunk_size,
         overlap=overlap,
         force=force,
@@ -203,15 +209,18 @@ async def kb_ingest_path(
 async def kb_search(
     query: str,
     domain: str = None,
+    sub_domain: str = None,
     top_k: int = 6,
 ) -> dict[str, Any]:
     """Hybrid dense+sparse search + bge-reranker-large over the static `knowledge_base` collection.
 
-    Use first for platform architecture, internal mesh URLs, local docs, and reference manuals.
+    Optionally filter by `domain` and/or `sub_domain`. Use first for platform architecture,
+    internal mesh URLs, local docs, and reference manuals.
     """
     return await km_kb_search(
         query=query,
         domain=domain,
+        sub_domain=sub_domain,
         top_k=top_k,
     )
 

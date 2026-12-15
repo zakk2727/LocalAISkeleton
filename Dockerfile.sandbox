@@ -32,6 +32,14 @@ RUN npm install -g npm@latest create-vite
 COPY requirements.txt .
 RUN python3 -m pip install --break-system-packages --no-cache-dir -r requirements.txt
 
+# 5. Install Tier 3 stealth browser (Camoufox + Playwright) & browser binary
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    xvfb \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --break-system-packages --no-cache-dir "camoufox[geoip]" playwright \
+    && python3 -m playwright install-deps firefox \
+    && python3 -m camoufox fetch
+
 # Verify Python, Node, and npm
 RUN python3 --version && node --version && npm --version
 

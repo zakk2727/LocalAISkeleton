@@ -123,6 +123,13 @@ WORKER_BUS_TOOLS = [
 ROLE_RESTRICTED_TOOLS = {
     "search_wikipedia": {"researcher"},
     "extract_wikipedia_tables": {"researcher"},
+    "dump_to_tmp": {"researcher"},
+    "read_file": {"researcher"},
+    "write_file": {"researcher"},
+    "edit_file": {"researcher"},
+    "exec_shell_command": {"researcher"},
+    "grep_search": {"researcher"},
+    "file_glob_search": {"researcher"},
 }
 
 
