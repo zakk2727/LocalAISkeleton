@@ -64,6 +64,8 @@
     <Compile Include="Assets\Scripts\ARIAWebSocketClient.cs" />
     <Compile Include="Assets\Scripts\HUD\AriaStackDashboardController.cs" />
     <Compile Include="Assets\Scripts\Audio\AriaVoicePlayer.cs" />
+    <Compile Include="Assets\Scripts\HUD\AriaHudTheme.cs" />
+    <Compile Include="Assets\Scripts\Audio\AriaVoiceRecorder.cs" />
     <Compile Include="Assets\Scripts\AriaHudFrame.cs" />
     <Compile Include="Assets\Scripts\HUD\AriaHudPanelsBuilder.cs" />
   </ItemGroup>

@@ -21,16 +21,6 @@ namespace ARIA.HUD
         [SerializeField] private string uploadUrl = "http://localhost:8001/files/upload";
         [SerializeField] private string customWorkspacePath = ""; // Optional: e.g. @"C:\ai-platform\workspace"
 
-        // Matches your exact HUD color palette
-        private static readonly Color32 ModalBackdrop = new Color32(5, 3, 2, 190);
-        private static readonly Color32 PanelBg = new Color32(13, 9, 5, 245);
-        private static readonly Color32 HeaderBg = new Color32(26, 17, 8, 250);
-        private static readonly Color32 RowBg = new Color32(20, 13, 6, 220);
-        private static readonly Color32 GoldPrimary = new Color32(232, 155, 60, 255);
-        private static readonly Color32 GoldBorder = new Color32(168, 100, 32, 210);
-        private static readonly Color32 TextWarm = new Color32(245, 214, 168, 255);
-        private static readonly Color32 DirTint = new Color32(140, 210, 255, 255);
-
         private static readonly HashSet<string> AllowedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -151,9 +141,9 @@ namespace ARIA.HUD
             rt.pivot = new Vector2(0.5f, 0f);
             rt.anchoredPosition = new Vector2(0f, 72f);
             rt.sizeDelta = new Vector2(540f, 28f);
-            _badgeContainer.GetComponent<Image>().color = HeaderBg;
+            _badgeContainer.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
             var ol = _badgeContainer.GetComponent<Outline>();
-            ol.effectColor = GoldBorder;
+            ol.effectColor = AriaHudTheme.GoldBorder;
             ol.effectDistance = new Vector2(1f, -1f);
 
             var txtGo = new GameObject("BadgeText", typeof(RectTransform), typeof(TextMeshProUGUI));
@@ -166,7 +156,7 @@ namespace ARIA.HUD
             _attachmentBadgeText = txtGo.GetComponent<TextMeshProUGUI>();
             _attachmentBadgeText.fontSize = 11.5f;
             _attachmentBadgeText.alignment = TextAlignmentOptions.MidlineLeft;
-            _attachmentBadgeText.color = GoldPrimary;
+            _attachmentBadgeText.color = AriaHudTheme.GoldPrimary;
 
             Button clearBtn = panelsBuilder.CreateButton(
                 _badgeContainer.transform,
@@ -192,7 +182,7 @@ namespace ARIA.HUD
             bgRt.anchorMax = Vector2.one;
             bgRt.offsetMin = Vector2.zero;
             bgRt.offsetMax = Vector2.zero;
-            _browserModal.GetComponent<Image>().color = ModalBackdrop;
+            _browserModal.GetComponent<Image>().color = AriaHudTheme.ModalBackdrop;
 
             // Main Modal Window (740 x 520)
             var winGo = new GameObject("BrowserWindow", typeof(RectTransform), typeof(Image), typeof(Outline));
@@ -203,9 +193,9 @@ namespace ARIA.HUD
             winRt.pivot = new Vector2(0.5f, 0.5f);
             winRt.anchoredPosition = Vector2.zero;
             winRt.sizeDelta = new Vector2(740f, 520f);
-            winGo.GetComponent<Image>().color = PanelBg;
+            winGo.GetComponent<Image>().color = AriaHudTheme.PanelBg;
             var winOl = winGo.GetComponent<Outline>();
-            winOl.effectColor = GoldBorder;
+            winOl.effectColor = AriaHudTheme.GoldBorder;
             winOl.effectDistance = new Vector2(1.5f, -1.5f);
 
             // Header Bar
@@ -217,7 +207,7 @@ namespace ARIA.HUD
             hRt.pivot = new Vector2(0.5f, 1f);
             hRt.anchoredPosition = Vector2.zero;
             hRt.sizeDelta = new Vector2(0f, 34f);
-            headerGo.GetComponent<Image>().color = HeaderBg;
+            headerGo.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
 
             var titleGo = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI));
             titleGo.transform.SetParent(headerGo.transform, false);
@@ -230,7 +220,7 @@ namespace ARIA.HUD
             titleTmp.fontSize = 13f;
             titleTmp.fontStyle = FontStyles.Bold;
             titleTmp.alignment = TextAlignmentOptions.MidlineLeft;
-            titleTmp.color = GoldPrimary;
+            titleTmp.color = AriaHudTheme.GoldPrimary;
             titleTmp.text = "ARCHIVE // SELECT IMAGE OR DOCUMENT";
 
             Button closeBtn = panelsBuilder.CreateButton(headerGo.transform, "CloseBtn", "[X]",
@@ -269,7 +259,7 @@ namespace ARIA.HUD
             pRt.sizeDelta = new Vector2(-28f, 22f);
             _currentPathText = pathGo.GetComponent<TextMeshProUGUI>();
             _currentPathText.fontSize = 11f;
-            _currentPathText.color = TextWarm;
+            _currentPathText.color = AriaHudTheme.TextWarm;
             _currentPathText.alignment = TextAlignmentOptions.MidlineLeft;
             _currentPathText.overflowMode = TextOverflowModes.Ellipsis;
             _currentPathText.textWrappingMode = TextWrappingModes.NoWrap;
@@ -339,7 +329,7 @@ namespace ARIA.HUD
                 foreach (var dir in dirs)
                 {
                     string capturedPath = dir.FullName;
-                    CreateFileRow($"[DIR]  {dir.Name}", "FOLDER", DirTint, () => NavigateTo(capturedPath));
+                    CreateFileRow($"[DIR]  {dir.Name}", "FOLDER", AriaHudTheme.DirTint, () => NavigateTo(capturedPath));
                 }
 
                 // 2. Supported Images & Documents
@@ -355,7 +345,7 @@ namespace ARIA.HUD
                         ? $"{file.Length / (1024f * 1024f):F1} MB"
                         : $"{Mathf.Max(1, file.Length / 1024)} KB";
 
-                    CreateFileRow($"[FILE] {file.Name}", sizeLabel, TextWarm, () =>
+                    CreateFileRow($"[FILE] {file.Name}", sizeLabel, AriaHudTheme.TextWarm, () =>
                     {
                         CloseCustomBrowser();
                         StartCoroutine(UploadFileCoroutine(capturedFile));
@@ -372,7 +362,7 @@ namespace ARIA.HUD
         {
             var rowGo = new GameObject("FileRow", typeof(RectTransform), typeof(Image), typeof(Button), typeof(LayoutElement));
             rowGo.transform.SetParent(_fileListContent, false);
-            rowGo.GetComponent<Image>().color = RowBg;
+            rowGo.GetComponent<Image>().color = AriaHudTheme.RowBg;
 
             var le = rowGo.GetComponent<LayoutElement>();
             le.minHeight = 30f;
@@ -403,7 +393,7 @@ namespace ARIA.HUD
             mRt.sizeDelta = new Vector2(80f, 0f);
             var mTmp = metaGo.GetComponent<TextMeshProUGUI>();
             mTmp.fontSize = 11f;
-            mTmp.color = GoldPrimary;
+            mTmp.color = AriaHudTheme.GoldPrimary;
             mTmp.alignment = TextAlignmentOptions.MidlineRight;
             mTmp.text = rightMeta;
 

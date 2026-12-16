@@ -1,10 +1,12 @@
 import os
 import re
 import json
+import httpx
 from typing import Any, Dict, List, Optional, Tuple
 from adapters.adapter import Adapter
 from .conversation_store import ConversationStore
 
+LLAMA_API_BASE_URL = os.getenv("LLAMA_API_BASE_URL", "http://llama-cpp-server:8080")
 
 class ContextCompactor:
     def __init__(
@@ -33,6 +35,52 @@ class ContextCompactor:
                 total_chars += len(json.dumps(msg["tool_calls"]))
             total_chars += 24  # Role & framing overhead
         return int(total_chars / 3.5)
+    
+    @classmethod
+    async def count_tokens_exact(
+        cls,
+        messages: List[Dict[str, Any]],
+        model_name: str,
+    ) -> int:
+        """
+        Queries llama-cpp-server's /tokenize endpoint for exact GGUF token counts.
+        Falls back to estimate_tokens() if the server is busy or unreachable.
+        """
+        if not messages:
+            return 0
+
+        serialized_parts: List[str] = []
+        framing_overhead = 0
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content") or ""
+            if isinstance(content, list):
+                content = json.dumps(content, ensure_ascii=False)
+            part = f"<|im_start|>{role}\n{content}"
+            if msg.get("tool_calls"):
+                part += f"\n{json.dumps(msg['tool_calls'], ensure_ascii=False)}"
+            part += "<|im_end|>\n"
+            serialized_parts.append(part)
+            framing_overhead += 4  # Chat template special-token safety margin
+
+        full_blob = "".join(serialized_parts)
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.post(
+                    f"{LLAMA_API_BASE_URL}/tokenize",
+                    json={
+                        "model": model_name,
+                        "content": full_blob,
+                        "add_special": True,
+                    },
+                )
+                if resp.status_code == 200:
+                    tokens = resp.json().get("tokens", [])
+                    return len(tokens) + framing_overhead
+        except Exception as exc:
+            print(f"[ARIA][Compactor] /tokenize fallback triggered: {exc}")
+
+        return cls.estimate_tokens(messages)
 
     @staticmethod
     def sanitize_unfinished_output(text: str, max_turn_chars: int = 24000) -> Tuple[str, bool]:
@@ -77,11 +125,12 @@ class ContextCompactor:
 
         return cleaned, was_trimmed
 
-    def should_compact(self, history: List[Dict[str, Any]], max_ctx: Optional[int] = None) -> bool:
+    async def should_compact(self, history: List[Dict[str, Any]], model_name: str, max_ctx: Optional[int] = None,) -> bool:
         limit = max_ctx or self.default_max_ctx
         if len(history) <= self.hot_window_size + 2:
             return False
-        return self.estimate_tokens(history) >= int(limit * self.trigger_ratio)
+        current_tokens = await self.count_tokens_exact(history, model_name)
+        return current_tokens >= int(limit * self.trigger_ratio)
 
     @staticmethod
     def _prune_stale_tool_outputs(
@@ -180,10 +229,11 @@ class ContextCompactor:
         force: bool = False,
     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         limit = max_ctx or self.default_max_ctx
-        before_tokens = self.estimate_tokens(history)
 
         if len(history) <= self.hot_window_size + 2:
             return history, None
+
+        before_tokens = await self.count_tokens_exact(history, model_name)
 
         if not force and before_tokens < int(limit * self.trigger_ratio):
             return history, None
@@ -202,7 +252,7 @@ class ContextCompactor:
         # Stage 1: Prune stale tool outputs first
         pruned_middle, pruned_count = self._prune_stale_tool_outputs(middle)
         candidate_history = anchor + pruned_middle + hot_window
-        after_prune_tokens = self.estimate_tokens(candidate_history)
+        after_prune_tokens = await self.count_tokens_exact(candidate_history, model_name)
 
         strategy = "tool_prune"
         final_history = candidate_history
@@ -224,7 +274,7 @@ class ContextCompactor:
             final_history = anchor + checkpoint_pair + hot_window
             strategy = "tool_prune+llm_summary"
 
-        after_tokens = self.estimate_tokens(final_history)
+        after_tokens = await self.count_tokens_exact(final_history, model_name)
 
         await ConversationStore.append_turn(
             session_id=session_id,

@@ -8,12 +8,6 @@ namespace ARIA.HUD
     [RequireComponent(typeof(AriaHudFeatureManager))]
     public class AriaHudPanelsBuilder : MonoBehaviour
     {
-        private static readonly Color32 PanelBg = new Color32(13, 9, 5, 220);
-        private static readonly Color32 HeaderBg = new Color32(26, 17, 8, 240);
-        private static readonly Color32 GoldPrimary = new Color32(232, 155, 60, 255);
-        private static readonly Color32 GoldBorder = new Color32(168, 100, 32, 190);
-        private static readonly Color32 TextWarm = new Color32(245, 214, 168, 255);
-
         [Header("3D Room Configuration")]
         [SerializeField] private Transform roomCenter; // Assign AriaCore or WorldHudRoom (0,0,0)
         [SerializeField] private Camera mainCamera;
@@ -109,7 +103,7 @@ namespace ARIA.HUD
             ddRt.pivot = new Vector2(0f, 1f);
             ddRt.anchoredPosition = new Vector2(36f, -54f);
             ddRt.sizeDelta = new Vector2(240f, 28f);
-            ddGo.GetComponent<Image>().color = HeaderBg;
+            ddGo.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
             AddOutline(ddGo);
 
             var labelGo = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI));
@@ -122,7 +116,7 @@ namespace ARIA.HUD
             var lTmp = labelGo.GetComponent<TextMeshProUGUI>();
             lTmp.fontSize = 12f;
             lTmp.alignment = TextAlignmentOptions.MidlineLeft;
-            lTmp.color = GoldPrimary;
+            lTmp.color = AriaHudTheme.GoldPrimary;
 
             var dd = ddGo.GetComponent<TMP_Dropdown>();
             dd.captionText = lTmp;
@@ -140,9 +134,19 @@ namespace ARIA.HUD
             muteBtn.onClick.AddListener(_mgr.ToggleVoiceMute);
             _mgr.muteButtonLabel = muteBtn.GetComponentInChildren<TextMeshProUGUI>();
 
-            // Stop / Barge-in Button (shifted left of VoiceMuteBtn, active only while streaming)
+            // Mic STT Toggle Button (left of VoiceMuteBtn)
+            Button micBtn = CreateButton(transform, "MicToggleBtn", "[MIC // OFF]",
+                new Vector2(1f, 1f), new Vector2(-304f, -54f), new Vector2(104f, 28f));
+            if (_mgr.voiceRecorder != null)
+            {
+                micBtn.onClick.AddListener(_mgr.voiceRecorder.ToggleMicListening);
+                _mgr.voiceRecorder.micButtonLabel = micBtn.GetComponentInChildren<TextMeshProUGUI>();
+            }
+            _mgr.micButtonLabel = micBtn.GetComponentInChildren<TextMeshProUGUI>();
+
+            // Stop / Barge-in Button (shifted left of MicToggleBtn)
             Button stopBtn = CreateButton(transform, "StopStreamBtn", "[■ STOP]",
-                new Vector2(1f, 1f), new Vector2(-304f, -54f), new Vector2(96f, 28f));
+                new Vector2(1f, 1f), new Vector2(-416f, -54f), new Vector2(96f, 28f));
             stopBtn.GetComponent<Image>().color = new Color32(90, 24, 12, 235);
             stopBtn.onClick.AddListener(_mgr.CancelGeneration);
             stopBtn.gameObject.SetActive(false);
@@ -181,7 +185,7 @@ namespace ARIA.HUD
             sRt.sizeDelta = new Vector2(-16f, 74f);
             var sTmp = statsGo.GetComponent<TextMeshProUGUI>();
             sTmp.fontSize = 12f;
-            sTmp.color = TextWarm;
+            sTmp.color = AriaHudTheme.TextWarm;
             sTmp.text = "RAW TOKENS: 0\nCOMPRESSED: 0\nEFFICIENCY: 100%\nPRESSURE: LOW";
             _mgr.telemetrySummaryText = sTmp;
 
@@ -222,7 +226,7 @@ namespace ARIA.HUD
             logGo.transform.SetParent(logContent, false);
             var logTmp = logGo.GetComponent<TextMeshProUGUI>();
             logTmp.fontSize = 11f;
-            logTmp.color = TextWarm;
+            logTmp.color = AriaHudTheme.TextWarm;
             logTmp.textWrappingMode = TextWrappingModes.Normal;
             logTmp.richText = true;
 
@@ -247,7 +251,7 @@ namespace ARIA.HUD
         {
             var cardGo = new GameObject("WorkerCard", typeof(RectTransform), typeof(Image), typeof(CanvasGroup), typeof(Button), typeof(VerticalLayoutGroup));
             cardGo.transform.SetParent(parent, false);
-            cardGo.GetComponent<Image>().color = HeaderBg;
+            cardGo.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
             AddOutline(cardGo);
 
             // In CreateWorkerCardProcedural (AriaHudPanelsBuilder.cs):
@@ -283,7 +287,7 @@ namespace ARIA.HUD
             var titleTmp = titleGo.GetComponent<TextMeshProUGUI>();
             titleTmp.fontSize = 11.5f;
             titleTmp.fontStyle = FontStyles.Bold;
-            titleTmp.color = GoldPrimary;
+            titleTmp.color = AriaHudTheme.GoldPrimary;
             var pinBtn = CreateButton(headerRow.transform, "PinBtn", "PIN", Vector2.zero, Vector2.zero, new Vector2(32f, 18f));
             var pinLe = pinBtn.gameObject.AddComponent<LayoutElement>();
             pinLe.preferredWidth = 32f;
@@ -298,7 +302,7 @@ namespace ARIA.HUD
             objGo.transform.SetParent(cardGo.transform, false);
             var objTmp = objGo.GetComponent<TextMeshProUGUI>();
             objTmp.fontSize = 10.5f;
-            objTmp.color = TextWarm;
+            objTmp.color = AriaHudTheme.TextWarm;
             objTmp.textWrappingMode = TextWrappingModes.Normal;
             objTmp.maxVisibleLines = 3;
             objTmp.overflowMode = TextOverflowModes.Ellipsis;
@@ -348,7 +352,7 @@ namespace ARIA.HUD
             var statsTmp = statsGo.GetComponent<TextMeshProUGUI>();
             statsTmp.fontSize = 9.5f;
             statsTmp.alignment = TextAlignmentOptions.MidlineRight;
-            statsTmp.color = TextWarm;
+            statsTmp.color = AriaHudTheme.TextWarm;
             statsTmp.textWrappingMode = TextWrappingModes.NoWrap;
             var view = cardGo.AddComponent<SubAgentNodeView>();
             view.BindProceduralReferences(
@@ -376,7 +380,7 @@ namespace ARIA.HUD
             rt.pivot = anchor;
             rt.anchoredPosition = pos;
             rt.sizeDelta = size;
-            root.GetComponent<Image>().color = PanelBg;
+            root.GetComponent<Image>().color = AriaHudTheme.PanelBg;
             AddOutline(root);
 
             // Header Bar
@@ -388,7 +392,7 @@ namespace ARIA.HUD
             hRt.pivot = new Vector2(0.5f, 1f);
             hRt.anchoredPosition = Vector2.zero;
             hRt.sizeDelta = new Vector2(0f, 30f);
-            header.GetComponent<Image>().color = HeaderBg;
+            header.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
 
             GameObject titleGo = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI));
             titleGo.transform.SetParent(header.transform, false);
@@ -401,7 +405,7 @@ namespace ARIA.HUD
             tTmp.fontSize = 12f;
             tTmp.fontStyle = FontStyles.Bold;
             tTmp.alignment = TextAlignmentOptions.MidlineLeft;
-            tTmp.color = GoldPrimary;
+            tTmp.color = AriaHudTheme.GoldPrimary;
             tTmp.text = title;
 
             // Minimize / Maximize Button
@@ -475,7 +479,7 @@ namespace ARIA.HUD
             rt.pivot = anchor;
             rt.anchoredPosition = pos;
             rt.sizeDelta = size;
-            go.GetComponent<Image>().color = HeaderBg;
+            go.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
             AddOutline(go);
 
             GameObject txtGo = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI));
@@ -489,7 +493,7 @@ namespace ARIA.HUD
             tmp.fontSize = 11.5f;
             tmp.fontStyle = FontStyles.Bold;
             tmp.alignment = TextAlignmentOptions.Center;
-            tmp.color = GoldPrimary;
+            tmp.color = AriaHudTheme.GoldPrimary;
             tmp.text = label;
 
             return go.GetComponent<Button>();
@@ -498,7 +502,7 @@ namespace ARIA.HUD
         private void AddOutline(GameObject go)
         {
             Outline ol = go.AddComponent<Outline>();
-            ol.effectColor = GoldBorder;
+            ol.effectColor = AriaHudTheme.GoldBorder;
             ol.effectDistance = new Vector2(1f, -1f);
         }
     }

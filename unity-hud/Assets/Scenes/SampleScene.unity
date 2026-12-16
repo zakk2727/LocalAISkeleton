@@ -4584,6 +4584,7 @@ MonoBehaviour:
   orbitalRings: {fileID: 1744636674}
   outputGain: 1
   muteVoice: 0
+  preBufferMs: 100
 --- !u!82 &1744636676
 AudioSource:
   m_ObjectHideFlags: 0
@@ -4698,6 +4699,7 @@ GameObject:
   - component: {fileID: 1792367756}
   - component: {fileID: 1792367757}
   - component: {fileID: 1792367758}
+  - component: {fileID: 1792367759}
   m_Layer: 5
   m_Name: Canvas
   m_TagString: Untagged
@@ -4844,6 +4846,8 @@ MonoBehaviour:
   subAgentTraceBody: {fileID: 0}
   subAgentTraceCloseBtn: {fileID: 0}
   attachmentUploader: {fileID: 1792367758}
+  micButtonLabel: {fileID: 0}
+  voiceRecorder: {fileID: 1792367759}
 --- !u!225 &1792367756
 CanvasGroup:
   m_ObjectHideFlags: 0
@@ -4892,6 +4896,35 @@ MonoBehaviour:
   promptInput: {fileID: 940755653}
   uploadUrl: http://localhost:8001/files/upload
   customWorkspacePath: 
+--- !u!114 &1792367759
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1792367749}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 82a34ce4848272242aa61262d1b1328f, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaVoiceRecorder
+  featureManager: {fileID: 1792367755}
+  wsClient: {fileID: 2043596468}
+  voicePlayer: {fileID: 1744636675}
+  micButtonLabel: {fileID: 0}
+  micListening: 0
+  idleVadThreshold: 0.0035
+  speakingVadThreshold: 0.16
+  speakerBleedRatio: 1.55
+  speechConfirmSeconds: 0.055
+  silenceHangoverSeconds: 0.2
+  maxUtteranceSeconds: 15
+  preRollSeconds: 0.75
+  activeDeviceName: 
+  activeSampleRate: 0
+  currentRms: 0
+  currentVadLevel: 0
+  isSpeechDetected: 0
 --- !u!1 &1886668517
 GameObject:
   m_ObjectHideFlags: 0

@@ -74,6 +74,9 @@ namespace ARIA.HUD
         private Coroutine _tracePollCoroutine;
         private string _lastSyncedSessionId;
 
+        public TextMeshProUGUI micButtonLabel;
+        public AriaVoiceRecorder voiceRecorder;
+
         private class AssistantTurnBlock
         {
             public GameObject root;
@@ -148,8 +151,8 @@ namespace ARIA.HUD
             {
                 muteButtonLabel.text = voicePlayer.muteVoice ? "[VOICE // MUTED]" : "[VOICE // ON]";
                 muteButtonLabel.color = voicePlayer.muteVoice
-                    ? new Color32(158, 123, 79, 255)
-                    : new Color32(232, 155, 60, 255);
+                    ? AriaHudTheme.GoldMuted
+                    : AriaHudTheme.GoldPrimary;
             }
             if (wsClient != null)
             {
@@ -354,7 +357,7 @@ namespace ARIA.HUD
                     SetStatus("ARIA // EXECUTING TOOL", AriaOrbitalRings.CoreState.ToolExecution);
                     _activeTurnBlock.toolCount++;
                     _activeTurnBlock.toolsToggleBtn.transform.parent.gameObject.SetActive(true);
-                    _activeTurnBlock.toolsBuffer.AppendLine("<color=#E89B3C>[CALL]</color> " + ExtractToolSummary(rawJson));
+                    _activeTurnBlock.toolsBuffer.AppendLine($"<color={AriaHudTheme.HexGoldPrimary}>[CALL]</color> " + ExtractToolSummary(rawJson));
                     _activeTurnBlock.toolsHeaderText.text =
                         (_activeTurnBlock.toolsExpanded ? "[-]" : "[+]") + " TOOL CALLS (" + _activeTurnBlock.toolCount + ")";
                     _activeTurnBlock.toolsBodyText.text = _activeTurnBlock.toolsBuffer.ToString();
@@ -364,7 +367,7 @@ namespace ARIA.HUD
                 case "tool_result":
                     if (_activeTurnBlock != null)
                     {
-                        _activeTurnBlock.toolsBuffer.AppendLine("<color=#A86420>[RESULT]</color> " + env.name + ": " + Truncate(env.result, 240));
+                        _activeTurnBlock.toolsBuffer.AppendLine($"<color={AriaHudTheme.HexGoldDark}>[RESULT]</color> " + env.name + ": " + Truncate(env.result, 240));
                         _activeTurnBlock.toolsBodyText.text = SanitizeForTmp(_activeTurnBlock.toolsBuffer.ToString());
                     }
                     // Next reasoning_chunk or content_chunk belongs to the next agent loop pass
@@ -377,7 +380,7 @@ namespace ARIA.HUD
 
                 case "ask_user":
                     EnsureAssistantTurn();
-                    _activeTurnBlock.contentBuffer.Append("\n<color=#E89B3C>[CLARIFICATION REQUIRED]</color> " + env.content);
+                    _activeTurnBlock.contentBuffer.Append($"\n<color={AriaHudTheme.HexGoldPrimary}>[CLARIFICATION REQUIRED]</color> " + env.content);
                     _activeTurnBlock.contentText.text = _activeTurnBlock.contentBuffer.ToString();
                     _awaitingClarification = true;
                     SetStreamingState(false);
@@ -389,6 +392,19 @@ namespace ARIA.HUD
                 case "context_compacted":
                     if (compactButton != null) compactButton.interactable = true;
                     SetStatus("CONTEXT COMPACTED // READY", AriaOrbitalRings.CoreState.Idle);
+                    break;
+
+                case "voice_transcribed":
+                    string spoken = !string.IsNullOrWhiteSpace(env.text) ? env.text : env.content;
+                    if (!string.IsNullOrWhiteSpace(spoken))
+                    {
+                        _startNewPassBlock = false;
+                        AppendUserTurn("[VOICE] " + spoken.Trim());
+                        if (!_awaitingClarification)
+                            StartAssistantTurn();
+                        SetStreamingState(true);
+                        _awaitingClarification = false;
+                    }
                     break;
 
                 case "audio_chunk":
@@ -412,7 +428,7 @@ namespace ARIA.HUD
                     {
                         if (_activeTurnBlock != null && _activeTurnBlock.contentText != null)
                         {
-                            _activeTurnBlock.contentBuffer.Append("\n<color=#A86420><i>[INTERRUPTED]</i></color>");
+                            _activeTurnBlock.contentBuffer.Append($"\n<color={AriaHudTheme.HexGoldDark}><i>[INTERRUPTED]</i></color>");
                             _activeTurnBlock.contentText.text = SanitizeForTmp(_activeTurnBlock.contentBuffer.ToString());
                         }
                         SetStreamingState(false);
@@ -544,27 +560,27 @@ namespace ARIA.HUD
                                 var ev = resp.events[i];
                                 string badgeColor = ev.event_type switch
                                 {
-                                    "tool_call" => "#E89B3C",
-                                    "tool_result" => "#38BDF8",
-                                    "completion" => "#34D399",
-                                    "error" => "#FF4D2E",
-                                    _ => "#F5D6A8"
+                                    "tool_call" => AriaHudTheme.HexGoldPrimary,
+                                    "tool_result" => AriaHudTheme.HexCyan,
+                                    "completion" => AriaHudTheme.HexEmerald,
+                                    "error" => AriaHudTheme.HexAlertRed,
+                                    _ => AriaHudTheme.HexTextWarm
                                 };
                                 sb.AppendLine($"<color={badgeColor}>[STEP {ev.step_num} - {ev.event_type.ToUpperInvariant()}] {ev.tool_name}</color>");
                                 if (!string.IsNullOrEmpty(ev.payload))
                                 {
-                                    sb.AppendLine($"<color=#F5D6A8>{SanitizeForTmp(Truncate(ev.payload, 320))}</color>\n");
+                                    sb.AppendLine($"<color={AriaHudTheme.HexTextWarm}>{SanitizeForTmp(Truncate(ev.payload, 320))}</color>\n");
                                 }
                                 if (!string.IsNullOrEmpty(ev.summary))
                                 {
-                                    sb.AppendLine($"<color=#F5D6A8>{SanitizeForTmp(Truncate(ev.summary, 320))}</color>\n");
+                                    sb.AppendLine($"<color={AriaHudTheme.HexTextWarm}>{SanitizeForTmp(Truncate(ev.summary, 320))}</color>\n");
                                 }
                             }
                             subAgentTraceBody.text = sb.ToString();
                         }
                         else
                         {
-                            subAgentTraceBody.text = "<color=#9E7B4F>Awaiting first step event...";
+                            subAgentTraceBody.text = $"<color={AriaHudTheme.HexTextWarm}>Awaiting first step event...";
                         }
                     }
                 }
@@ -658,7 +674,7 @@ namespace ARIA.HUD
                                 {
                                     string fnName = t.tool_calls[tc].function != null ? t.tool_calls[tc].function.name : "tool";
                                     string fnArgs = t.tool_calls[tc].function != null ? t.tool_calls[tc].function.arguments : "";
-                                    _activeTurnBlock.toolsBuffer.AppendLine("<color=#E89B3C>[CALL]</color> " + fnName + ": " + Truncate(fnArgs, 120));
+                                    _activeTurnBlock.toolsBuffer.AppendLine($"<color={AriaHudTheme.HexGoldPrimary}>[CALL]</color> " + fnName + ": " + Truncate(fnArgs, 120));
                                 }
                                 _activeTurnBlock.toolsHeaderText.text = "[+] TOOL CALLS (" + _activeTurnBlock.toolCount + ")";
                                 _activeTurnBlock.toolsBodyText.text = SanitizeForTmp(_activeTurnBlock.toolsBuffer.ToString());
@@ -672,8 +688,7 @@ namespace ARIA.HUD
                         }
                         else if (t.role == "tool" && _activeTurnBlock != null)
                         {
-                            _activeTurnBlock.toolsBuffer.AppendLine(
-                                "<color=#A86420>[RESULT]</color> " + Truncate(t.content, 240)
+                            _activeTurnBlock.toolsBuffer.AppendLine($"<color={AriaHudTheme.HexGoldDark}>[RESULT]</color> " + Truncate(t.content, 240)
                             );
                             _activeTurnBlock.toolsBodyText.text = SanitizeForTmp(_activeTurnBlock.toolsBuffer.ToString());
                         }
@@ -690,7 +705,7 @@ namespace ARIA.HUD
             btnGo.transform.SetParent(parent, false);
             btnGo.GetComponent<LayoutElement>().minWidth = 58f;
             btnGo.GetComponent<LayoutElement>().preferredWidth = 58f;
-            btnGo.GetComponent<Image>().color = new Color32(28, 18, 9, 235);
+            btnGo.GetComponent<Image>().color = AriaHudTheme.ButtonBg;
 
             GameObject txtGo = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI));
             txtGo.transform.SetParent(btnGo.transform, false);
@@ -704,7 +719,7 @@ namespace ARIA.HUD
             tmp.fontSize = 10.5f;
             tmp.fontStyle = FontStyles.Bold;
             tmp.alignment = TextAlignmentOptions.Center;
-            tmp.color = new Color32(232, 155, 60, 255);
+            tmp.color = AriaHudTheme.GoldPrimary;
             tmp.text = labelText;
 
             return btnGo.GetComponent<Button>();
@@ -736,7 +751,7 @@ namespace ARIA.HUD
             labelGo.GetComponent<LayoutElement>().flexibleWidth = 1f;
             TextMeshProUGUI labelTmp = labelGo.GetComponent<TextMeshProUGUI>();
             labelTmp.fontSize = 14f;
-            labelTmp.color = new Color32(232, 155, 60, 255);
+            labelTmp.color = AriaHudTheme.GoldPrimary;
             labelTmp.text = "<b>YOU:</b>";
 
             Button copyBtn = CreateSmallCopyButton(headerRow.transform);
@@ -753,7 +768,7 @@ namespace ARIA.HUD
             bodyGo.transform.SetParent(root.transform, false);
             TextMeshProUGUI bodyTmp = bodyGo.GetComponent<TextMeshProUGUI>();
             bodyTmp.fontSize = 14f;
-            bodyTmp.color = new Color32(245, 214, 168, 255);
+            bodyTmp.color = AriaHudTheme.TextWarm;
             bodyTmp.text = SanitizeForTmp(rawPrompt);
         }
 
@@ -780,7 +795,7 @@ namespace ARIA.HUD
 
             GameObject btnGo = new GameObject("AccordionToggle", typeof(RectTransform), typeof(Image), typeof(Button), typeof(LayoutElement));
             btnGo.transform.SetParent(rowGo.transform, false);
-            btnGo.GetComponent<Image>().color = new Color32(24, 16, 8, 200);
+            btnGo.GetComponent<Image>().color = AriaHudTheme.AccordionBg;
             btnGo.GetComponent<LayoutElement>().flexibleWidth = 1f;
             toggleBtn = btnGo.GetComponent<Button>();
 
@@ -845,7 +860,7 @@ namespace ARIA.HUD
             labelGo.GetComponent<LayoutElement>().flexibleWidth = 1f;
             TextMeshProUGUI labelTmp = labelGo.GetComponent<TextMeshProUGUI>();
             labelTmp.fontSize = 14f;
-            labelTmp.color = new Color32(232, 155, 60, 255);
+            labelTmp.color = AriaHudTheme.GoldPrimary;
             labelTmp.text = "<b>ARIA:</b>";
 
             Button copyRespBtn = CreateSmallCopyButton(headerRow.transform);
@@ -857,7 +872,7 @@ namespace ARIA.HUD
             });
 
             // Collapsible [Thinking] + [COPY]
-            CreateAccordion(root.transform, "[+] THINKING", new Color32(158, 123, 79, 255), block.reasoningBuffer,
+            CreateAccordion(root.transform, "[+] THINKING", AriaHudTheme.GoldMuted, block.reasoningBuffer,
                 out block.reasoningToggleBtn, out block.reasoningHeaderText, out block.reasoningBodyText);
             block.reasoningToggleBtn.onClick.AddListener(() =>
             {
@@ -870,7 +885,7 @@ namespace ARIA.HUD
             });
 
             // Collapsible [Tool Calls] + [COPY]
-            CreateAccordion(root.transform, "[+] TOOL CALLS (0)", new Color32(217, 138, 60, 255), block.toolsBuffer,
+            CreateAccordion(root.transform, "[+] TOOL CALLS (0)", AriaHudTheme.GoldPrimary, block.toolsBuffer,
                 out block.toolsToggleBtn, out block.toolsHeaderText, out block.toolsBodyText);
             block.toolsToggleBtn.onClick.AddListener(() =>
             {
@@ -887,7 +902,7 @@ namespace ARIA.HUD
             block.contentText.fontSize = 14.5f;
             block.contentText.lineSpacing = 4f;
             block.contentText.paragraphSpacing = 14f;
-            block.contentText.color = new Color32(245, 214, 168, 255);
+            block.contentText.color = AriaHudTheme.TextWarm;
             _activeTurnBlock = block;
         }
 
@@ -897,8 +912,8 @@ namespace ARIA.HUD
             go.transform.SetParent(sessionsListContent, false);
             go.GetComponent<LayoutElement>().minHeight = 28f;
             go.GetComponent<Image>().color = sessionId == ActiveSessionId
-                ? new Color32(75, 44, 14, 210)
-                : new Color32(18, 12, 6, 180);
+                ? AriaHudTheme.SessionActiveBg
+                : AriaHudTheme.SessionRowBg;
 
             GameObject txtGo = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI));
             txtGo.transform.SetParent(go.transform, false);
@@ -912,7 +927,7 @@ namespace ARIA.HUD
             tmp.fontSize = 12f;
             tmp.alignment = TextAlignmentOptions.MidlineLeft;
             tmp.overflowMode = TextOverflowModes.Ellipsis;
-            tmp.color = new Color32(245, 214, 168, 255);
+            tmp.color = AriaHudTheme.TextWarm;
             tmp.text = title;
 
             go.GetComponent<Button>().onClick.AddListener(() => StartCoroutine(LoadConversationRoutine(sessionId)));
@@ -923,14 +938,14 @@ namespace ARIA.HUD
             MetadataEnvelope meta = JsonUtility.FromJson<MetadataEnvelope>(rawJson);
             if (meta == null || meta.metrics == null || telemetrySummaryText == null) return;
 
-            string warnHex = "#E89B3C";
+            string warnHex = AriaHudTheme.HexGoldPrimary;
             switch (meta.metrics.warning)
             {
                 case "high":
-                    warnHex = "#FF4D2E";
+                    warnHex = AriaHudTheme.HexAlertRed;
                     break;
                 case "medium":
-                    warnHex = "#FFB020";
+                    warnHex = AriaHudTheme.HexWarningAmber;
                     break;
             }
 
@@ -953,7 +968,7 @@ namespace ARIA.HUD
                 row.transform.SetParent(segmentsListContent, false);
                 TextMeshProUGUI tmp = row.GetComponent<TextMeshProUGUI>();
                 tmp.fontSize = 11.5f;
-                tmp.color = new Color32(217, 138, 60, 230);
+                tmp.color = AriaHudTheme.GoldSegment;
                 tmp.text = "#" + seg.original_index + " [" + seg.level + "] " + seg.compressed_count + "/" + seg.token_count + " tok";
             }
         }
@@ -1059,10 +1074,36 @@ namespace ARIA.HUD
             }));
         }
 
+        public void SubmitVoicePrompt(string transcribedText)
+        {
+            if (string.IsNullOrWhiteSpace(transcribedText) || wsClient == null) return;
+
+            string clean = transcribedText.Trim();
+            _startNewPassBlock = false;
+            AppendUserTurn("[VOICE] " + clean);
+            if (!_awaitingClarification)
+                StartAssistantTurn();
+
+            SetStreamingState(true);
+
+            string payload = JsonUtility.ToJson(new OutgoingPromptPayload
+            {
+                type = "voice_message",
+                session_id = ActiveSessionId,
+                prompt = clean,
+                model_name = SelectedModelName,
+                image_url = "",
+                file_path = "",
+                file_name = ""
+            });
+            wsClient.SendRawJson(payload);
+            _awaitingClarification = false;
+        }
+
         [Serializable] private class OutgoingPromptPayload { public string type; public string session_id; public string prompt; public string model_name; public string image_url; public string file_path; public string file_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
-        [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string name; public string result; public string message; public int sample_rate; public string data; }
+        [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string text; public string name; public string result; public string message; public int sample_rate; public string data; }
         [Serializable] private class ModelItem { public string name; public string id; }
         [Serializable] private class ModelListWrapper { public ModelItem[] items; }
         [Serializable] private class ConvItem { public string session_id; public string name; }
@@ -1096,11 +1137,6 @@ namespace ARIA.HUD
         private Button _inspectButton;
         private Button _cancelButton;
         private Button _pinButton;
-        private readonly Color _queuedColor = new Color32(168, 162, 158, 255);
-        private readonly Color _runningColor = new Color32(232, 155, 60, 255);
-        private readonly Color _completedColor = new Color32(52, 211, 153, 255);
-        private readonly Color _failedColor = new Color32(239, 68, 68, 255);
-        private readonly Color _cancelledColor = new Color32(251, 146, 60, 255);
         private string _taskId;
         private AriaHudFeatureManager.SubAgentUpdateEvent _latestState;
         private float _targetProgress;
@@ -1164,7 +1200,7 @@ namespace ARIA.HUD
             if (_roleTitleText != null)
             {
                 string shortId = data.task_id.Length >= 6 ? data.task_id.Substring(0, 6) : data.task_id;
-                _roleTitleText.text = $"{data.agent_role.ToUpperInvariant()}  <color=#9E7B4F>#{shortId}";
+                _roleTitleText.text = $"{data.agent_role.ToUpperInvariant()}  <color={AriaHudTheme.HexGoldMuted}>#{shortId}";
             }
             if (_objectiveText != null && !string.IsNullOrEmpty(data.objective))
                 _objectiveText.text = data.objective;
@@ -1228,12 +1264,12 @@ namespace ARIA.HUD
         {
             return status switch
             {
-                "queued" => _queuedColor,
-                "running" => _runningColor,
-                "completed" => _completedColor,
-                "failed" => _failedColor,
-                "cancelled" => _cancelledColor,
-                _ => _runningColor
+                "queued" => AriaHudTheme.StatusQueued,
+                "running" => AriaHudTheme.StatusRunning,
+                "completed" => AriaHudTheme.StatusCompleted,
+                "failed" => AriaHudTheme.StatusFailed,
+                "cancelled" => AriaHudTheme.StatusCancelled,
+                _ => AriaHudTheme.StatusRunning
             };
         }
     }

@@ -23,13 +23,6 @@ namespace ARIA.HUD
         [SerializeField] private float minPanelHeight = 320f;
         [SerializeField] private float maxPanelHeight = 820f;
 
-        private static readonly Color32 CardBg = new Color32(18, 12, 6, 225);
-        private static readonly Color32 SubHeaderBg = new Color32(30, 20, 10, 240);
-        private static readonly Color32 SlotCardBg = new Color32(12, 8, 4, 235);
-        private static readonly Color32 GoldPrimary = new Color32(232, 155, 60, 255);
-        private static readonly Color32 GoldBorder = new Color32(168, 100, 32, 170);
-        private static readonly Color32 TextWarm = new Color32(245, 214, 168, 255);
-
         private CanvasGroup _stationLockoutGroup;
         private HudCollapsiblePanel _unifiedPanel;
         private RectTransform _unifiedRect;
@@ -227,9 +220,9 @@ namespace ARIA.HUD
         {
             var cardGo = new GameObject($"SubCard_{title}", typeof(RectTransform), typeof(Image), typeof(Outline), typeof(VerticalLayoutGroup));
             cardGo.transform.SetParent(parent, false);
-            cardGo.GetComponent<Image>().color = CardBg;
+            cardGo.GetComponent<Image>().color = AriaHudTheme.CardBg;
             var ol = cardGo.GetComponent<Outline>();
-            ol.effectColor = GoldBorder;
+            ol.effectColor = AriaHudTheme.GoldBorder;
             ol.effectDistance = new Vector2(1f, -1f);
 
             var vlg = cardGo.GetComponent<VerticalLayoutGroup>();
@@ -243,7 +236,7 @@ namespace ARIA.HUD
             // Header Bar
             var headerGo = new GameObject("SubHeader", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
             headerGo.transform.SetParent(cardGo.transform, false);
-            headerGo.GetComponent<Image>().color = SubHeaderBg;
+            headerGo.GetComponent<Image>().color = AriaHudTheme.SubHeaderBg;
             headerGo.GetComponent<LayoutElement>().minHeight = 26f;
 
             var hlg = headerGo.GetComponent<HorizontalLayoutGroup>();
@@ -260,7 +253,7 @@ namespace ARIA.HUD
             var titleTmp = titleGo.GetComponent<TextMeshProUGUI>();
             titleTmp.fontSize = 11.5f;
             titleTmp.fontStyle = FontStyles.Bold;
-            titleTmp.color = GoldPrimary;
+            titleTmp.color = AriaHudTheme.GoldPrimary;
             titleTmp.text = title;
 
             Button toggleBtn = panelsBuilder.CreateButton(headerGo.transform, "ToggleBtn", startExpanded ? "[-]" : "[+]",
@@ -439,7 +432,7 @@ namespace ARIA.HUD
         {
             var cardGo = new GameObject($"SlotWorker_{slotId}", typeof(RectTransform), typeof(Image), typeof(Outline), typeof(VerticalLayoutGroup));
             cardGo.transform.SetParent(parent, false);
-            cardGo.GetComponent<Image>().color = SlotCardBg;
+            cardGo.GetComponent<Image>().color = AriaHudTheme.SlotCardBg;
             var ol = cardGo.GetComponent<Outline>();
             ol.effectColor = new Color32(120, 72, 24, 150);
             ol.effectDistance = new Vector2(1f, -1f);
@@ -476,7 +469,7 @@ namespace ARIA.HUD
             var titleTmp = titleGo.GetComponent<TextMeshProUGUI>();
             titleTmp.fontSize = 11f;
             titleTmp.fontStyle = FontStyles.Bold;
-            titleTmp.color = GoldPrimary;
+            titleTmp.color = AriaHudTheme.GoldPrimary;
 
             var stateGo = new GameObject("SlotState", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
             stateGo.transform.SetParent(rowGo.transform, false);
@@ -492,7 +485,7 @@ namespace ARIA.HUD
             var kvTmp = kvGo.GetComponent<TextMeshProUGUI>();
             kvTmp.fontSize = 10.5f;
             kvTmp.alignment = TextAlignmentOptions.MidlineRight;
-            kvTmp.color = TextWarm;
+            kvTmp.color = AriaHudTheme.TextWarm;
 
             Slider slider = CreateFlowProgressBar(cardGo.transform, 5f);
             Image fillImg = slider.fillRect.GetComponent<Image>();
@@ -535,7 +528,7 @@ namespace ARIA.HUD
             var tmp = go.GetComponent<TextMeshProUGUI>();
             tmp.fontSize = 12f;
             tmp.lineSpacing = 3f;
-            tmp.color = TextWarm;
+            tmp.color = AriaHudTheme.TextWarm;
             tmp.richText = true;
             tmp.textWrappingMode = TextWrappingModes.Normal;
             tmp.text = initialText;
@@ -566,7 +559,7 @@ namespace ARIA.HUD
             fillRt.anchorMax = Vector2.one;
             fillRt.offsetMin = Vector2.zero;
             fillRt.offsetMax = Vector2.zero;
-            fillGo.GetComponent<Image>().color = GoldPrimary;
+            fillGo.GetComponent<Image>().color = AriaHudTheme.GoldPrimary;
 
             var slider = bgGo.GetComponent<Slider>();
             slider.interactable = false;

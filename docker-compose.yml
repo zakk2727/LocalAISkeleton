@@ -26,6 +26,7 @@ volumes:
   postgres_data_persistent:
   qdrant_data_persistent:
   redis_data_persistent:
+  huggingface_cache_persistent:
 
 # ==============================================================================
 # SERVICES (Total Allocated: 26.0 Threads / 46.0 GB RAM)
@@ -231,6 +232,9 @@ services:
       - HOST=0.0.0.0
       - TTS_BASE_URL=http://aria-tts-engine:8880
       - TTS_VOICE=bf_isabella
+      #- TTS_SPEED=1.08
+      - STT_BASE_URL=http://aria-stt-engine:8000
+      - STT_MODEL=Systran/faster-distil-whisper-small.en
     depends_on:
       open-terminal:
         condition: service_started
@@ -280,7 +284,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '2.0'
+          cpus: '4.0'
           memory: 2G
 
   # 10. OFFLINE WIKIPEDIA FALLBACK (Kiwix ZIM Server)
@@ -328,3 +332,25 @@ services:
         limits:
           cpus: '6.0'
           memory: 10G
+
+  # 12. Speech-to-Text Engine (CPU - Low-Latency English Transcription)
+  stt-engine:
+    <<: *common-base
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    container_name: aria-stt-engine
+    ports:
+      - "8881:8000"
+    environment:
+      #- WHISPER__MODEL=Systran/faster-distil-whisper-small.en
+      - WHISPER__INFERENCE_DEVICE=cpu
+      - WHISPER__COMPUTE_TYPE=int8
+      - WHISPER__CPU_THREADS=2
+      - WHISPER__TTL=-1
+      #- PRELOAD_MODELS=["Systran/faster-distil-whisper-small.en"]
+    volumes:
+      - huggingface_cache_persistent:/home/ubuntu/.cache/huggingface
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G

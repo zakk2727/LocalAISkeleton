@@ -12,6 +12,9 @@ namespace ARIA.HUD
         [Range(0f, 1.5f)] public float outputGain = 1.0f;
         public bool muteVoice = false;
 
+        [Range(0f, 300f)] public float preBufferMs = 100f;
+        private volatile bool _buffering = true;
+
         private const int BackendSampleRate = 24000;
         private int _unitySampleRate = 48000;
         private readonly ConcurrentQueue<float> _sampleQueue = new ConcurrentQueue<float>();
@@ -20,6 +23,9 @@ namespace ARIA.HUD
         private volatile float _currentRms;
         private volatile bool _isPlayingAudio;
         private bool _wasPlayingLastFrame;
+        public bool IsPlaying => _isPlayingAudio && !muteVoice;
+        public float CurrentOutputRms => (_isPlayingAudio && !muteVoice) ? _currentRms : 0f;
+
 
         private void Awake()
         {
@@ -97,6 +103,7 @@ namespace ARIA.HUD
             while (_sampleQueue.TryDequeue(out _)) { }
             _currentRms = 0f;
             _isPlayingAudio = false;
+            _buffering = true;
             _lastSample = 0f;
             _resamplePhase = 0f;
         }
@@ -106,6 +113,19 @@ namespace ARIA.HUD
             int frames = data.Length / channels;
             double sumSquares = 0.0;
             int readCount = 0;
+
+            int minSamples = Mathf.RoundToInt(_unitySampleRate * (preBufferMs / 1000f));
+            if (_buffering)
+            {
+                if (_sampleQueue.Count < minSamples)
+                {
+                    Array.Clear(data, 0, data.Length);
+                    _currentRms = 0f;
+                    _isPlayingAudio = false;
+                    return;
+                }
+                _buffering = false;
+            }
 
             for (int f = 0; f < frames; f++)
             {
@@ -132,6 +152,7 @@ namespace ARIA.HUD
             {
                 _currentRms = 0f;
                 _isPlayingAudio = false;
+                _buffering = true;
             }
         }
     }
