@@ -42,6 +42,12 @@ SUBAGENT_PROFILES = {
     ),
 }
 
+SUBAGENT_ROLE_EFFORT: Dict[str, str] = {
+    "researcher": "medium",
+    "analyst": "high",
+    "coder": "xhigh",
+}
+
 ORCHESTRATOR_TOOLS = [
     {
         "type": "function",
@@ -54,6 +60,11 @@ ORCHESTRATOR_TOOLS = [
                     "agent_role": {"type": "string", "enum": ["researcher", "coder", "analyst"]},
                     "objective": {"type": "string", "description": "Clear, self-contained task instructions."},
                     "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["none", "low", "medium", "high", "xhigh"],
+                        "description": "Optional reasoning depth override (defaults: researcher=medium, analyst=high, coder=xhigh).",
+                    },
                 },
                 "required": ["agent_role", "objective"],
             },
@@ -321,6 +332,7 @@ class SubAgentOrchestrator:
                     model_name=orch.session.active_draft.get("model")
                     or "ARIA-27B-Multimodal",
                     allowed_tools=args.get("allowed_tools"),
+                    reasoning_effort=args.get("reasoning_effort"),
                 )
                 return json.dumps(
                     {"task_id": task_id, "status": "running", "bus": orch.bus_channel}
@@ -609,7 +621,13 @@ class SubAgentOrchestrator:
         objective: str,
         model_name: str,
         allowed_tools: Optional[List[str]] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> str:
+        effective_effort = (
+            reasoning_effort.strip().lower()
+            if reasoning_effort
+            else SUBAGENT_ROLE_EFFORT.get(agent_role, "medium")
+        )
         task_id = str(uuid.uuid4())
         tid = uuid.UUID(task_id)
         sid_str = str(self.session.session_id)
@@ -648,7 +666,7 @@ class SubAgentOrchestrator:
         )
 
         task = self.session.spawn_background_task(
-            self._run_worker(task_id, agent_role, objective, model_name, allowed_tools),
+            self._run_worker(task_id, agent_role, objective, model_name, allowed_tools, effective_effort),
             label=f"subagent:{agent_role}:{task_id[:8]}",
         )
         self.active_workers[task_id] = task
@@ -698,6 +716,7 @@ class SubAgentOrchestrator:
         objective: str,
         model_name: str,
         allowed_tools: Optional[List[str]] = None,
+        reasoning_effort: str = "medium",
     ) -> None:
         tid = _parse_uuid(task_id)
         ctx_token = _active_worker_ctx.set({"role": agent_role, "task_id": task_id})
@@ -795,6 +814,7 @@ class SubAgentOrchestrator:
                     tools=worker_tools,
                     allow_default_tools=False,
                     reasoning_control=False,
+                    reasoning_effort=reasoning_effort,
                 ):
                     ev_type = ev.get("type")
                     if ev_type == "content":

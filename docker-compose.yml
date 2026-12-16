@@ -137,6 +137,8 @@ services:
     <<: *common-base
     image: qdrant/qdrant:latest
     container_name: qdrant
+    environment:
+      - QDRANT__LOG_LEVEL=WARN
     ports:
       - "6333:6333"      
       - "6334:6334"
@@ -176,6 +178,7 @@ services:
         limits:
           cpus: '1.0'
           memory: 2G
+    command: ["postgres", "-c", "log_checkpoints=off"]
 
   # 5. CACHE & MESSAGE BROKER
   redis:
@@ -280,6 +283,7 @@ services:
     ports:
       - "8880:8880"
     environment:
+      - UVICORN_LOG_LEVEL=warning
       - USE_GPU=false
     deploy:
       resources:
@@ -341,12 +345,11 @@ services:
     ports:
       - "8881:8000"
     environment:
-      #- WHISPER__MODEL=Systran/faster-distil-whisper-small.en
+      - LOG_LEVEL=warning
       - WHISPER__INFERENCE_DEVICE=cpu
       - WHISPER__COMPUTE_TYPE=int8
       - WHISPER__CPU_THREADS=2
       - WHISPER__TTL=-1
-      #- PRELOAD_MODELS=["Systran/faster-distil-whisper-small.en"]
     volumes:
       - huggingface_cache_persistent:/home/ubuntu/.cache/huggingface
     deploy:

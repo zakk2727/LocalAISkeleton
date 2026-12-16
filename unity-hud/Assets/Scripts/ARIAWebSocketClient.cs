@@ -29,7 +29,16 @@ public class AriaWebSocketClient : MonoBehaviour
         _ws.OnMessage += (bytes) =>
         {
             string message = Encoding.UTF8.GetString(bytes);
-            Debug.Log($"[ARIA Stream] {message}");
+            // Only log non-streaming lifecycle/tool events so base64 audio & token ticks don't flood the Console
+            if (!message.Contains("\"audio_chunk\"") &&
+                !message.Contains("\"content_chunk\"") &&
+                !message.Contains("\"reasoning_chunk\"") &&
+                !message.Contains("\"context_metadata\"") &&
+                !message.Contains("\"timings\""))
+            {
+                Debug.Log($"[ARIA WS] {message}");
+            }
+            //Debug.Log($"[ARIA Stream] {message}");
             // Dispatch incoming JSON events to your Unity HUD here
             eventRouter?.OnRawJsonReceived(message);
         };

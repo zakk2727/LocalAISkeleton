@@ -144,14 +144,20 @@ namespace ARIA.HUD
             }
             _mgr.micButtonLabel = micBtn.GetComponentInChildren<TextMeshProUGUI>();
 
-            // Stop / Barge-in Button (shifted left of MicToggleBtn)
+            // Reasoning Effort Toggle Button (left of MicToggleBtn)
+            Button thinkBtn = CreateButton(transform, "ReasoningEffortBtn", "[THINK // AUTO]",
+                new Vector2(1f, 1f), new Vector2(-416f, -54f), new Vector2(124f, 28f));
+            thinkBtn.onClick.AddListener(_mgr.CycleReasoningEffort);
+            _mgr.reasoningEffortLabel = thinkBtn.GetComponentInChildren<TextMeshProUGUI>();
+            _mgr.RefreshReasoningEffortLabel();
+
+            // Stop / Barge-in Button (shifted left of ReasoningEffortBtn)
             Button stopBtn = CreateButton(transform, "StopStreamBtn", "[■ STOP]",
-                new Vector2(1f, 1f), new Vector2(-416f, -54f), new Vector2(96f, 28f));
+                new Vector2(1f, 1f), new Vector2(-548f, -54f), new Vector2(96f, 28f));
             stopBtn.GetComponent<Image>().color = new Color32(90, 24, 12, 235);
             stopBtn.onClick.AddListener(_mgr.CancelGeneration);
             stopBtn.gameObject.SetActive(false);
             _mgr.stopButton = stopBtn;
-
         }
 
         private void BuildSessionsDrawer(Transform parent)
@@ -433,7 +439,6 @@ namespace ARIA.HUD
             return panel;
         }
         
-
         public ScrollRect CreateScrollArea(Transform parent, Vector2 offsetMin, Vector2 offsetMax, out RectTransform contentRt)
         {
             GameObject scrollGo = new GameObject("ScrollView", typeof(RectTransform), typeof(ScrollRect), typeof(RectMask2D));

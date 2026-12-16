@@ -871,9 +871,12 @@ class AgentSession:
         except asyncio.CancelledError:
             pass
         
-    async def run_turn(self, model_name: str):
+    async def run_turn(self, model_name: str, reasoning_effort: str = "medium"):
         def is_detached() -> bool:
             return asyncio.current_task() is not self.dialogue_task
+        
+        effort_rank = {"none": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4}
+        current_effort = (reasoning_effort or "medium").strip().lower()
 
         self.state = SessionState.STREAMING
         self.active_model_name = model_name
@@ -882,8 +885,12 @@ class AgentSession:
         max_passes = 25
 
         try:
-            for _ in range(max_passes):
+            for pass_idx in range(max_passes):
                 slot_ctx_limit = await Adapter.get_slot_ctx_size(model_name)
+                
+                # Escalate voice/low turn to at least 'medium' once tools kick off or turn moves to background
+                if (pass_idx > 0 or is_detached()) and effort_rank.get(current_effort, 2) < effort_rank["medium"]:
+                    current_effort = "medium"
 
                 async with self.history_lock:
                     sys_prompt = load_aria_system_prompt()
@@ -937,6 +944,7 @@ class AgentSession:
                     messages=messages_snapshot,
                     tools=mcp_manager.openai_tools,
                     reasoning_control=True,
+                    reasoning_effort=current_effort,
                 ):
                     self.touch_activity()
                     ev_type = event.get("type")
@@ -1078,16 +1086,10 @@ class AgentSession:
 
                     if t_name == "ask_clarification":
                         if is_detached():
-                            tool_result_str = json.dumps(
-                                {
-                                    "note": "Turn moved to background; proceed autonomously or defer clarification."
-                                }
-                            )
+                            tool_result_str = json.dumps({"note": "Turn moved to background; proceed autonomously or defer clarification."})
                         else:
                             parsed_args = json.loads(t_args or "{}")
-                            question = parsed_args.get(
-                                "question", "Could you clarify what you need?"
-                            )
+                            question = parsed_args.get("question", "Could you clarify what you need?")
                             self.state = SessionState.AWAITING_USER
 
                             if self.tts_enabled:
@@ -1104,15 +1106,11 @@ class AgentSession:
                             tool_result_str = json.dumps({"user_answer": user_reply})
                     else:
                         if not is_detached():
-                            await self.emit(
-                                "status_update", content=f"Running tool: {t_name}..."
-                            )
+                            await self.emit("status_update", content=f"Running tool: {t_name}...")
                         try:
                             tool_result = await mcp_manager.execute_tool(t_name, t_args)
                         except Exception as tool_err:
-                            tool_result = json.dumps(
-                                {"error": f"Tool '{t_name}' failed: {tool_err}"}
-                            )
+                            tool_result = json.dumps({"error": f"Tool '{t_name}' failed: {tool_err}"})
                         tool_result_str = str(tool_result)
 
                     if not is_detached():
@@ -1206,7 +1204,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
         try:
             while True:
                 raw = await websocket.receive_text()
-                print(f"[ARIA WS RECV] {raw[:300]}")
+                #print(f"[ARIA WS RECV] {raw[:300]}")
                 data = json.loads(raw)
                 msg_type = data.get("type", "message")
                 session.touch_activity()
@@ -1347,8 +1345,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
             print(f"[ARIA] WebSocket receiver error: {exc}")
 
     async def worker():
-        def _spawn_foreground_turn(target_model: str):
-            task = asyncio.create_task(session.run_turn(model_name=target_model))
+        def _spawn_foreground_turn(target_model: str, target_effort: str = "medium"):
+            task = asyncio.create_task(session.run_turn(model_name=target_model, reasoning_effort=target_effort))
             session.dialogue_task = task
 
             def _on_done(t: asyncio.Task):
@@ -1360,7 +1358,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
         try:
             while True:
                 event = await session.inbox.get()
-                print(f"[ARIA WORKER] dequeued event: {event.get('type')}")
+                #print(f"[ARIA WORKER] dequeued event: {event.get('type')}")
                 ev_type = event.get("type")
                 model_name = event.get("model") or default_model
 
@@ -1401,6 +1399,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
                         batch.append(peek)
 
                     is_voice_batch = any(bool(item.get("is_voice", False)) for item in batch)
+                    default_effort = "low" if is_voice_batch else "medium"
+                    active_effort = next((item.get("reasoning_effort") for item in batch if item.get("reasoning_effort")), default_effort,)
                     merged_prompts: List[str] = []
                     image_blocks: List[Dict] = []
                     file_notes: List[str] = []
@@ -1495,8 +1495,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
                         else:
                             await session.barge_in()
 
-                    print(f"[ARIA WORKER] Starting run_turn for model={model_name}")
-                    _spawn_foreground_turn(model_name)
+                    print(f"[ARIA WORKER] Starting run_turn for model={model_name}, effort={active_effort}")
+                    _spawn_foreground_turn(model_name, active_effort)
         except asyncio.CancelledError:
             raise
         except Exception as loop_exc:

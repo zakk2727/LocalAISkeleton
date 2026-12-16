@@ -76,6 +76,11 @@ namespace ARIA.HUD
 
         public TextMeshProUGUI micButtonLabel;
         public AriaVoiceRecorder voiceRecorder;
+        public TextMeshProUGUI reasoningEffortLabel;
+
+        private static readonly string[] ReasoningEffortTiers = { "", "none", "low", "medium", "high", "xhigh" };
+        private int _reasoningEffortIndex = 0;
+        public string SelectedReasoningEffort => ReasoningEffortTiers[_reasoningEffortIndex];
 
         private class AssistantTurnBlock
         {
@@ -227,6 +232,7 @@ namespace ARIA.HUD
                 session_id = ActiveSessionId,
                 prompt = promptToSend,
                 model_name = SelectedModelName,
+                reasoning_effort = SelectedReasoningEffort,
                 image_url = imageDataUrl,
                 file_path = savedPath,
                 file_name = fileName
@@ -1092,6 +1098,7 @@ namespace ARIA.HUD
                 session_id = ActiveSessionId,
                 prompt = clean,
                 model_name = SelectedModelName,
+                reasoning_effort = SelectedReasoningEffort,
                 image_url = "",
                 file_path = "",
                 file_name = ""
@@ -1100,7 +1107,29 @@ namespace ARIA.HUD
             _awaitingClarification = false;
         }
 
-        [Serializable] private class OutgoingPromptPayload { public string type; public string session_id; public string prompt; public string model_name; public string image_url; public string file_path; public string file_name; }
+        public void CycleReasoningEffort()
+        {
+            _reasoningEffortIndex = (_reasoningEffortIndex + 1) % ReasoningEffortTiers.Length;
+            RefreshReasoningEffortLabel();
+        }
+
+        public void RefreshReasoningEffortLabel()
+        {
+            if (reasoningEffortLabel == null) return;
+            string current = SelectedReasoningEffort;
+            if (string.IsNullOrEmpty(current))
+            {
+                reasoningEffortLabel.text = "[THINK // AUTO]";
+                reasoningEffortLabel.color = AriaHudTheme.GoldMuted;
+            }
+            else
+            {
+                reasoningEffortLabel.text = $"[THINK // {current.ToUpperInvariant()}]";
+                reasoningEffortLabel.color = AriaHudTheme.StatusRunning;
+            }
+        }
+
+        [Serializable] private class OutgoingPromptPayload { public string type; public string session_id; public string prompt; public string model_name; public string reasoning_effort; public string image_url; public string file_path; public string file_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
         [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string text; public string name; public string result; public string message; public int sample_rate; public string data; }

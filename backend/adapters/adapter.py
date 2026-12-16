@@ -135,6 +135,7 @@ class Adapter:
         tools: list[dict] | None = None,
         allow_default_tools: bool = True,
         reasoning_control: bool = True,
+        reasoning_effort: str | None = None,
         id_slot: int = -1,
     ):
         instance = Adapter.get_client_for_model(model_name)
@@ -153,7 +154,7 @@ class Adapter:
                 seen_names.add(name)
                 active_tools.append(t)
 
-        payload: dict = {
+                payload: dict = {
             "model": instance.model_id,
             "messages": messages,
             "temperature": instance.temperature,
@@ -162,6 +163,11 @@ class Adapter:
             "reasoning_control": reasoning_control,
             "cache_prompt": True,
         }
+        if reasoning_effort:
+            effort_val = reasoning_effort.strip().lower()
+            payload["reasoning_effort"] = effort_val
+            if effort_val == "none":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
         if active_tools:
             payload["tools"] = active_tools
         if id_slot >= 0:

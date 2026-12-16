@@ -62,6 +62,7 @@ namespace ARIA.HUD
             public string type = "voice_audio";
             public string session_id;
             public string model_name;
+            public string reasoning_effort;
             public string data;
         }
 
@@ -292,6 +293,7 @@ namespace ARIA.HUD
                 type = "voice_audio",
                 session_id = featureManager.ActiveSessionId,
                 model_name = featureManager.SelectedModelName,
+                reasoning_effort = featureManager.SelectedReasoningEffort,
                 data = Convert.ToBase64String(wavBytes)
             });
             wsClient.SendRawJson(json);
