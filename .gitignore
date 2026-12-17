@@ -31,6 +31,7 @@ data/heretic-master/*
 # Logs & Scratchpad
 logs/*.log
 workspace/*
+tools/rh_fetch_patch.mjs
 
 # Python & Node Artifacts
 __pycache__/

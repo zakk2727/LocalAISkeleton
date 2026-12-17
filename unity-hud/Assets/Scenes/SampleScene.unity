@@ -4700,6 +4700,7 @@ GameObject:
   - component: {fileID: 1792367757}
   - component: {fileID: 1792367758}
   - component: {fileID: 1792367759}
+  - component: {fileID: 1792367760}
   m_Layer: 5
   m_Name: Canvas
   m_TagString: Untagged
@@ -4840,14 +4841,17 @@ MonoBehaviour:
   stopButton: {fileID: 0}
   muteButtonLabel: {fileID: 0}
   allPanels: []
+  allDockableWindows: []
   subAgentsListContent: {fileID: 0}
   subAgentTraceDrawer: {fileID: 0}
   subAgentTraceHeader: {fileID: 0}
   subAgentTraceBody: {fileID: 0}
   subAgentTraceCloseBtn: {fileID: 0}
   attachmentUploader: {fileID: 1792367758}
+  tradingSim: {fileID: 0}
   micButtonLabel: {fileID: 0}
   voiceRecorder: {fileID: 1792367759}
+  reasoningEffortLabel: {fileID: 0}
 --- !u!225 &1792367756
 CanvasGroup:
   m_ObjectHideFlags: 0
@@ -4925,6 +4929,22 @@ MonoBehaviour:
   currentRms: 0
   currentVadLevel: 0
   isSpeechDetected: 0
+--- !u!114 &1792367760
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1792367749}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 051cf5292d438b74aa0f8adcd533f0cb, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaTradingSimController
+  panelsBuilder: {fileID: 0}
+  featureManager: {fileID: 0}
+  startingCash: 25000
+  tickInterval: 1.5
 --- !u!1 &1886668517
 GameObject:
   m_ObjectHideFlags: 0

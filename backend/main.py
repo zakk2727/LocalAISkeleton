@@ -34,6 +34,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from tools.knowledge_memory import index_agent_turn
+from trading.robinhood_sim import RobinhoodSimService
 
 # Caps concurrent bge-m3 embedding requests to avoid saturating CPU threads on port 8082
 _QDRANT_INDEX_SEM = asyncio.Semaphore(2)
@@ -74,8 +75,10 @@ mcp_manager = MCPToolManager()
 async def lifespan(app: FastAPI):
     await db.connect()
     await SubAgentOrchestrator.ensure_schema()
+    await RobinhoodSimService.ensure_schema()    
     await mcp_manager.startup()
     SubAgentOrchestrator.register_with_mcp(mcp_manager)
+    RobinhoodSimService.register_with_mcp(mcp_manager)
     yield
     if _TTS_HTTP_CLIENT and not _TTS_HTTP_CLIENT.is_closed:
         await _TTS_HTTP_CLIENT.aclose()
@@ -124,6 +127,49 @@ async def list_session_agents(session_id: str):
 async def get_subagent_events(task_id: str):
     events = await SubAgentOrchestrator.get_task_events(task_id)
     return {"task_id": task_id, "events": events}
+
+@app.get("/trading/account")
+async def get_trading_account(watchlist: Optional[str] = "NVDA,AAPL,TSLA,MSFT,SPY,BTC-USD"):
+    state = await RobinhoodSimService.get_account_state()
+    if watchlist:
+        syms = [s.strip().upper() for s in watchlist.split(",") if s.strip()]
+        state["quotes"] = await RobinhoodSimService.fetch_batch_rh_quotes(syms)
+    else:
+        state["quotes"] = {}
+    return state
+
+@app.get("/trading/orders")
+async def get_trading_orders(symbol: Optional[str] = None, limit: int = 25):
+    return {"orders": await RobinhoodSimService.get_order_history(symbol=symbol, limit=limit)}
+
+@app.post("/trading/order")
+async def post_manual_trading_order(payload: Dict):
+    return await RobinhoodSimService.place_order(
+        symbol=payload.get("symbol", ""),
+        side=payload.get("side", "BUY"),
+        qty=float(payload.get("qty", 1)),
+        order_type=payload.get("order_type", "MARKET"),
+        limit_price=payload.get("limit_price"),
+        rationale=payload.get("rationale", "Manual HUD order"),
+        source="MANUAL-HUD",
+        session_id=payload.get("session_id"),
+    )
+    
+@app.get("/mcp/schema/{tool_name}")
+async def get_mcp_tool_schema(tool_name: str):
+    for t in mcp_manager.openai_tools:
+        fn = t["function"]
+        if fn["name"] == tool_name:
+            return fn
+    return {"error": f"Tool '{tool_name}' not found"}
+
+@app.post("/mcp/test/{tool_name}")
+async def test_mcp_tool(tool_name: str, payload: Dict = {}):
+    raw = await mcp_manager.execute_tool(tool_name, json.dumps(payload))
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"raw": raw}
 
 async def _transcribe_wav_bytes(audio_bytes: bytes, filename: str = "mic.wav") -> str:
     client = _get_tts_client()
@@ -882,6 +928,7 @@ class AgentSession:
         self.active_model_name = model_name
         self.active_completion_id = None
         orch_token = self.orchestrator.bind_context()
+        trade_token = RobinhoodSimService.bind_session(self)
         max_passes = 25
 
         try:
@@ -1147,6 +1194,7 @@ class AgentSession:
             if not is_detached():
                 await self.emit("error", message=str(exc))
         finally:
+            RobinhoodSimService.reset_session(trade_token)
             self.orchestrator.reset_context(orch_token)
             if not is_detached():
                 self.active_completion_id = None

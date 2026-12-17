@@ -28,6 +28,26 @@ COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/nod
 # 3. Install latest Vite for React
 RUN npm install -g npm@latest create-vite
 
+# Pre-install mcp-remote globally and patch RFC 9207 issuer check for Robinhood OAuth redirects
+RUN npm install -g mcp-remote && \
+    node -e ' \
+      const fs = require("fs"); \
+      const path = require("path"); \
+      const root = "/usr/local/lib/node_modules/mcp-remote/dist"; \
+      if (fs.existsSync(root)) { \
+        for (const f of fs.readdirSync(root)) { \
+          if (!f.endsWith(".js")) continue; \
+          const p = path.join(root, f); \
+          let s = fs.readFileSync(p, "utf8"); \
+          if (s.includes("validateAuthorizationResponseIssuer")) { \
+            s = s.replace(/(function validateAuthorizationResponseIssuer\([^)]*\)\s*\{)/g, "$1 if (!arguments[1]) return;"); \
+            fs.writeFileSync(p, s); \
+            console.log("Patched mcp-remote RFC 9207 check in:", p); \
+          } \
+        } \
+      } \
+    '
+
 # 4. Copy unified requirements.txt and install system-wide
 COPY requirements.txt .
 RUN python3 -m pip install --break-system-packages --no-cache-dir -r requirements.txt

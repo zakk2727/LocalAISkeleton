@@ -44,7 +44,7 @@ public class AriaEventRouter : MonoBehaviour
     public ARIA.HUD.AriaHudFeatureManager featureManager;
 
     private readonly ConcurrentQueue<string> _incomingQueue = new ConcurrentQueue<string>();
-    private bool _isReasoning = false;
+    public bool _isReasoning = false;
 
     private void Start()
     {
@@ -100,8 +100,6 @@ public class AriaEventRouter : MonoBehaviour
         if (statusBadge != null) statusBadge.text = "PROCESSING...";
         coreVisualizer?.SetState(AriaCoreVisualizer.AriaState.Thinking);
 
-        //wsClient?.SendMessageToAria(text);
-
         if (featureManager != null)
         {
             featureManager.SubmitPrompt(text);
@@ -114,78 +112,9 @@ public class AriaEventRouter : MonoBehaviour
         }
     }
 
-    // Called from AriaWebSocketClient._ws.OnMessage (any thread)
     public void OnRawJsonReceived(string json)
     {
         _incomingQueue.Enqueue(json);
-    }
-
-    private void ProcessJsonOnMainThread(string json)
-    {
-        try
-        {
-            AriaPacket packet = JsonUtility.FromJson<AriaPacket>(json);
-
-            switch (packet.type)
-            {
-                case "reasoning_chunk":
-                    if (!_isReasoning)
-                    {
-                        _isReasoning = true;
-                        if (statusBadge != null) statusBadge.text = "REASONING...";
-                        if (responseDisplay != null) responseDisplay.text += "\n<color=#64748B><i>[Thinking] ";
-                    }
-                    if (responseDisplay != null) responseDisplay.text += packet.chunk;
-                    break;
-
-                case "content_chunk":
-                    if (_isReasoning)
-                    {
-                        _isReasoning = false;
-                        if (responseDisplay != null) responseDisplay.text += "</i></color>\n";
-                    }
-                    if (statusBadge != null) statusBadge.text = "STREAMING...";
-                    if (responseDisplay != null) responseDisplay.text += packet.chunk;
-                    break;
-
-                case "tool_call":
-                    string toolName = packet.tool != null ? packet.tool.name : "TOOL";
-                    if (statusBadge != null) statusBadge.text = $"TOOL: {toolName.ToUpper()}";
-                    coreVisualizer?.SetState(AriaCoreVisualizer.AriaState.ToolExecution);
-                    break;
-
-                case "status_update":
-                    if (statusBadge != null) statusBadge.text = packet.content.ToUpper();
-                    break;
-
-                case "ask_user":
-                    if (statusBadge != null) statusBadge.text = "AWAITING CLARIFICATION";
-                    if (responseDisplay != null) responseDisplay.text += $"\n<color=#F59E0B><b>[ARIA QUERY]:</b></color> {packet.content}\n";
-                    coreVisualizer?.SetState(AriaCoreVisualizer.AriaState.Idle);
-                    break;
-
-                case "metadata":
-                    if (packet.metrics != null && contextTelemetryText != null)
-                    {
-                        float savedPct = (1f - packet.metrics.efficiency) * 100f;
-                        contextTelemetryText.text = $"CTX: {packet.metrics.total_compressed}/{packet.metrics.total_raw} TOKENS ({savedPct:F0}% COMP)";
-                    }
-                    break;
-
-                case "subagent_update":
-                case "subagent_sync":
-                    break;
-
-                default:
-                    if (statusBadge != null) statusBadge.text = "ONLINE // READY";
-                    coreVisualizer?.SetState(AriaCoreVisualizer.AriaState.Idle);
-                    break;
-            }
-        }
-        catch (Exception e)
-        {
-            Debug.LogWarning($"[ARIA JSON Parse] {e.Message} | Raw: {json}");
-        }
     }
 
     public void NotifySocketConnected()

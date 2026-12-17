@@ -9,6 +9,18 @@ from mcp.client.sse import sse_client
 
 CUSTOM_TOOLS_PATH = Path("/ai-platform/models/custom_tools.json")
 
+BLOCKED_LIVE_TRADING_TOOLS = {
+    "place_equity_order",
+    "place_option_order",
+    "place_crypto_order",
+    "place_advanced_order",
+    "cancel_equity_order",
+    "cancel_option_order",
+    "cancel_crypto_order",
+    "cancel_advanced_order",
+    "cancel_option_exercise",
+    "exercise_option",
+}
 
 class MCPToolManager:
     _instance = None
@@ -64,6 +76,9 @@ class MCPToolManager:
                 # Discover tools from the MCP server and format for llama.cpp
                 tools_response = await session.list_tools()
                 for tool in tools_response.tools:
+                    if tool.name in BLOCKED_LIVE_TRADING_TOOLS:
+                        continue
+
                     self.tool_to_server[tool.name] = server_name
                     self.openai_tools = [
                         t for t in self.openai_tools if t.get("function", {}).get("name") != tool.name
@@ -102,6 +117,13 @@ class MCPToolManager:
 
     async def execute_tool(self, name: str, raw_arguments: str) -> str:
         """Execute either an in-process virtual tool or an external MCP server tool."""
+        if name in BLOCKED_LIVE_TRADING_TOOLS:
+            return json.dumps({
+                "status": "BLOCKED_SIMULATION_MODE",
+                "error": f"Live execution tool '{name}' is disabled. Use 'sim_place_order' to execute in the Postgres paper-trading sandbox."
+            })
+
+        
         if name in self.local_handlers:
             return await self.local_handlers[name](raw_arguments)
 

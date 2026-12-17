@@ -13,6 +13,22 @@
         "python3",
         "/ai-platform/tools/skill_tools.py"
       ]
+    },
+    "robinhood-trading": {
+      "command": "docker",
+      "args": [
+        "exec",
+        "-i",
+        "-w",
+        "/ai-platform",
+        "-e",
+        "MCP_REMOTE_CONFIG_DIR=/ai-platform/workspace/.mcp-auth",
+        "open-terminal",
+        "npx",
+        "-y",
+        "mcp-remote",
+        "https://agent.robinhood.com/mcp/trading"
+      ]
     }
   }
 }

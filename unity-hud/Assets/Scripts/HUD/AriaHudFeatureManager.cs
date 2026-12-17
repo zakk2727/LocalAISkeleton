@@ -27,7 +27,6 @@ namespace ARIA.HUD
         public TextMeshProUGUI statusBadgeText;
         public AriaVoicePlayer voicePlayer;
 
-
         [Header("UI Containers (Populated by Builder)")]
         public TMP_Dropdown modelDropdown;
         public RectTransform sessionsListContent;
@@ -52,6 +51,9 @@ namespace ARIA.HUD
         [Header("Attachments")]
         [SerializeField] private AriaAttachmentUploader attachmentUploader;
 
+        [Header("Robinhood Agent Trading")]
+        [SerializeField] private AriaTradingSimController tradingSim;
+
         public string ActiveSessionId { get; private set; }
         public string SelectedModelName
         {
@@ -69,7 +71,6 @@ namespace ARIA.HUD
         private bool _startNewPassBlock;
         private readonly List<string> _availableModels = new List<string>();
 
-
         private readonly Dictionary<string, SubAgentNodeView> _activeWorkerCards = new Dictionary<string, SubAgentNodeView>();
         private string _inspectedTaskId;
         private Coroutine _tracePollCoroutine;
@@ -82,7 +83,7 @@ namespace ARIA.HUD
         private static readonly string[] ReasoningEffortTiers = { "", "none", "low", "medium", "high", "xhigh" };
         private int _reasoningEffortIndex = 0;
         public string SelectedReasoningEffort => ReasoningEffortTiers[_reasoningEffortIndex];
-
+        
         private class AssistantTurnBlock
         {
             public GameObject root;
@@ -108,6 +109,9 @@ namespace ARIA.HUD
             if (attachmentUploader == null)
                 attachmentUploader = GetComponent<AriaAttachmentUploader>();
 
+            if (tradingSim == null)
+                tradingSim = GetComponent<AriaTradingSimController>();
+
             if (subAgentTraceCloseBtn != null)
             {
                 subAgentTraceCloseBtn.onClick.RemoveAllListeners();
@@ -119,7 +123,6 @@ namespace ARIA.HUD
                 subAgentTraceDrawer.SetActive(false);
             }
 
-            //ActiveSessionId = PlayerPrefs.GetString("aria_session_id", Guid.NewGuid().ToString());
             StartCoroutine(FetchModelsRoutine());
             StartCoroutine(FetchConversationsRoutine());
             ToggleZenMode();
@@ -140,6 +143,15 @@ namespace ARIA.HUD
             {
                 if (allPanels[i] != null)
                     allPanels[i].SetMinimized(_zenMode, false);
+            }
+
+            if (_zenMode)
+            {
+                for (int i = 0; i < allDockableWindows.Count; i++)
+                {
+                    if (allDockableWindows[i] != null)
+                        allDockableWindows[i].SetExpanded(false, false);
+                }
             }
         }
 
@@ -239,6 +251,8 @@ namespace ARIA.HUD
                 file_name = fileName
             });
 
+            ScrollTranscriptToBottom();
+
             if (wsClient != null)
                 Debug.Log($"[ARIA Outgoing] {payload}");
                 wsClient.SendRawJson(payload);
@@ -305,8 +319,6 @@ namespace ARIA.HUD
                     {
                         SetStreamingState(false);
                         SetStatus("ONLINE // READY", AriaOrbitalRings.CoreState.Idle);
-
-                        // If Unity already has an active session from PlayerPrefs/history, sync backend to it
                         if (!string.IsNullOrEmpty(ActiveSessionId) && ActiveSessionId != env.session_id)
                         {
                             SendSwitchSessionIfNeeded(ActiveSessionId);
@@ -319,7 +331,6 @@ namespace ARIA.HUD
                         }
                     }
                     break;
-
 
                 case "metadata":
                     UpdateTelemetryUI(rawJson);
@@ -340,9 +351,23 @@ namespace ARIA.HUD
                     }
                     break;
 
+                case "sim_trade":
+                    if (tradingSim != null)
+                    {
+                        tradingSim.OnRemoteSimTrade(
+                            env.symbol,
+                            env.side,
+                            env.qty,
+                            env.fill_price,
+                            string.IsNullOrEmpty(env.source) ? "ARIA-MCP" : env.source,
+                            env.rationale
+                        );
+                    }
+                    break;
+
                 case "reasoning_chunk":
                     EnsureAssistantTurn();
-                    SetStatus("ARIA // REASONING", AriaOrbitalRings.CoreState.Thinking);
+                    SetStatus("THINKING...", AriaOrbitalRings.CoreState.Thinking);
                     _activeTurnBlock.reasoningBuffer.Append(env.chunk);
                     _activeTurnBlock.reasoningToggleBtn.transform.parent.gameObject.SetActive(true);
                     _activeTurnBlock.reasoningHeaderText.text =
@@ -353,7 +378,7 @@ namespace ARIA.HUD
 
                 case "content_chunk":
                     EnsureAssistantTurn();
-                    SetStatus("ARIA // STREAMING", AriaOrbitalRings.CoreState.Speaking);
+                    SetStatus("STREAMING...", AriaOrbitalRings.CoreState.Speaking);
                     _activeTurnBlock.contentBuffer.Append(env.chunk);
                     _activeTurnBlock.contentText.text = SanitizeForTmp(_activeTurnBlock.contentBuffer.ToString());
                     ScrollTranscriptToBottom();
@@ -361,14 +386,13 @@ namespace ARIA.HUD
 
                 case "tool_call":
                     EnsureAssistantTurn();
-                    SetStatus("ARIA // EXECUTING TOOL", AriaOrbitalRings.CoreState.ToolExecution);
+                    SetStatus("EXECUTING TOOL", AriaOrbitalRings.CoreState.ToolExecution);
                     _activeTurnBlock.toolCount++;
                     _activeTurnBlock.toolsToggleBtn.transform.parent.gameObject.SetActive(true);
                     _activeTurnBlock.toolsBuffer.AppendLine($"<color={AriaHudTheme.HexGoldPrimary}>[CALL]</color> " + ExtractToolSummary(rawJson));
                     _activeTurnBlock.toolsHeaderText.text =
                         (_activeTurnBlock.toolsExpanded ? "[-]" : "[+]") + " TOOL CALLS (" + _activeTurnBlock.toolCount + ")";
                     _activeTurnBlock.toolsBodyText.text = _activeTurnBlock.toolsBuffer.ToString();
-                    //ScrollTranscriptToBottom();
                     break;
 
                 case "tool_result":
@@ -377,12 +401,11 @@ namespace ARIA.HUD
                         _activeTurnBlock.toolsBuffer.AppendLine($"<color={AriaHudTheme.HexGoldDark}>[RESULT]</color> " + env.name + ": " + Truncate(env.result, 240));
                         _activeTurnBlock.toolsBodyText.text = SanitizeForTmp(_activeTurnBlock.toolsBuffer.ToString());
                     }
-                    // Next reasoning_chunk or content_chunk belongs to the next agent loop pass
                     _startNewPassBlock = true;
                     break;
 
                 case "status_update":
-                    SetStatus("ARIA // " + env.content.ToUpperInvariant(), AriaOrbitalRings.CoreState.Thinking);
+                    SetStatus("STATUS: " + env.content.ToUpperInvariant(), AriaOrbitalRings.CoreState.Thinking);
                     break;
 
                 case "ask_user":
@@ -391,7 +414,7 @@ namespace ARIA.HUD
                     _activeTurnBlock.contentText.text = _activeTurnBlock.contentBuffer.ToString();
                     _awaitingClarification = true;
                     SetStreamingState(false);
-                    SetStatus("AWAITING INPUT // CLARIFY", AriaOrbitalRings.CoreState.ToolExecution);
+                    SetStatus("AWAITING CLARIFICATION", AriaOrbitalRings.CoreState.ToolExecution);
                     if (promptInput != null) promptInput.ActivateInputField();
                     ScrollTranscriptToBottom();
                     break;
@@ -1031,8 +1054,9 @@ namespace ARIA.HUD
                 .Replace("\u2022", "-")      // •
                 .Replace("\u2014", "--")     // —
                 .Replace("\u2013", "-")      // –
-                .Replace("\u2026", "...");    // …
-
+                .Replace("\u2026", "...")    // …
+                .Replace("\u2586", ">");
+                
             cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"\*\*(.+?)\*\*", "<b>$1</b>");
             return cleaned;
         }
@@ -1105,6 +1129,9 @@ namespace ARIA.HUD
                 file_name = ""
             });
             wsClient.SendRawJson(payload);
+
+            ScrollTranscriptToBottom();
+
             _awaitingClarification = false;
         }
 
@@ -1133,7 +1160,16 @@ namespace ARIA.HUD
         [Serializable] private class OutgoingPromptPayload { public string type; public string session_id; public string prompt; public string model_name; public string reasoning_effort; public string image_url; public string file_path; public string file_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
-        [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string text; public string name; public string result; public string message; public int sample_rate; public string data; }
+        [Serializable] private class WsEnvelope { public string type; public string session_id; public string chunk; public string content; public string text; public string name; public string result; public string message; public int sample_rate; public string data; // Simulated Trading ("sim_trade") fields
+            public string order_id;
+            public string symbol;
+            public string side;
+            public float qty;
+            public float fill_price;
+            public float realized_pnl;
+            public string source;
+            public string rationale;
+        }
         [Serializable] private class ModelItem { public string name; public string id; }
         [Serializable] private class ModelListWrapper { public ModelItem[] items; }
         [Serializable] private class ConvItem { public string session_id; public string name; }

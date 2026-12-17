@@ -9,7 +9,7 @@ namespace ARIA.HUD
     public class AriaHudPanelsBuilder : MonoBehaviour
     {
         [Header("3D Room Configuration")]
-        [SerializeField] private Transform roomCenter; // Assign AriaCore or WorldHudRoom (0,0,0)
+        [SerializeField] private Transform roomCenter;
         [SerializeField] private Camera mainCamera;
         [SerializeField] private float roomRadius = 16f;
         [SerializeField] private float canvasWorldScale = 0.029f;
@@ -444,9 +444,9 @@ namespace ARIA.HUD
             tTmp.fontStyle = FontStyles.Bold;
             tTmp.alignment = TextAlignmentOptions.MidlineLeft;
             tTmp.overflowMode = TextOverflowModes.Ellipsis;
+            tTmp.textWrappingMode = TextWrappingModes.NoWrap;
             tTmp.color = AriaHudTheme.GoldPrimary;
-            tTmp.text = title; 
-            //tTmp.textWrappingMode = TextWrappingModes.NoWrap;
+            tTmp.text = title;
 
             // Expand / Dock Button
             Button toggleBtn = CreateButton(header.transform, "WindowToggleBtn", "[OPEN]",
@@ -474,6 +474,7 @@ namespace ARIA.HUD
             win.bodyCanvasGroup = body.GetComponent<CanvasGroup>();
             win.toggleLabel = toggleBtn.GetComponentInChildren<TextMeshProUGUI>();
             toggleBtn.onClick.AddListener(win.Toggle);
+            win.SetExpanded(false, instant: true);
 
             return win;
         }
@@ -617,6 +618,5 @@ namespace ARIA.HUD
             ol.effectColor = bright ? AriaHudTheme.GoldBorderBright : AriaHudTheme.GoldBorder;
             ol.effectDistance = new Vector2(1f, -1f);
         }
-
     }
 }
