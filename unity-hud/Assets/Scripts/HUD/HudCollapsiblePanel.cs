@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using TMPro;
 using UnityEngine;
@@ -20,13 +21,18 @@ namespace ARIA.HUD
         public CanvasGroup bodyCanvasGroup;
         public TextMeshProUGUI toggleLabel;
 
+        public event Action<float> OnHeightChanged;
+
         private RectTransform _rect;
+        private LayoutElement _layoutElement;
         private Coroutine _animRoutine;
         public bool IsMinimized { get; private set; }
+        public float CurrentHeight => _rect != null ? _rect.sizeDelta.y : (IsMinimized ? collapsedHeight : expandedSize.y);
 
         private void Awake()
         {
             _rect = GetComponent<RectTransform>();
+            _layoutElement = GetComponent<LayoutElement>();
             SetMinimized(startMinimized, instant: true);
         }
 
@@ -47,7 +53,7 @@ namespace ARIA.HUD
 
             if (instant || !gameObject.activeInHierarchy)
             {
-                _rect.sizeDelta = targetSize;
+                ApplyHeight(targetSize);
                 if (bodyContainer != null) bodyContainer.gameObject.SetActive(!IsMinimized);
                 if (bodyCanvasGroup != null) bodyCanvasGroup.alpha = IsMinimized ? 0f : 1f;
             }
@@ -55,6 +61,17 @@ namespace ARIA.HUD
             {
                 _animRoutine = StartCoroutine(AnimatePanel(targetSize, !IsMinimized));
             }
+        }
+
+        private void ApplyHeight(Vector2 size)
+        {
+            _rect.sizeDelta = size;
+            if (_layoutElement != null)
+            {
+                _layoutElement.minHeight = size.y;
+                _layoutElement.preferredHeight = size.y;
+            }
+            OnHeightChanged?.Invoke(size.y);
         }
 
         private IEnumerator AnimatePanel(Vector2 targetSize, bool showBody)
@@ -71,13 +88,13 @@ namespace ARIA.HUD
             {
                 elapsed += Time.unscaledDeltaTime;
                 float t = Mathf.SmoothStep(0f, 1f, elapsed / animationDuration);
-                _rect.sizeDelta = Vector2.Lerp(startSize, targetSize, t);
+                ApplyHeight(Vector2.Lerp(startSize, targetSize, t));
                 if (bodyCanvasGroup != null)
                     bodyCanvasGroup.alpha = Mathf.Lerp(startAlpha, endAlpha, t);
                 yield return null;
             }
 
-            _rect.sizeDelta = targetSize;
+            //_rect.sizeDelta = targetSize;
             if (bodyCanvasGroup != null) bodyCanvasGroup.alpha = endAlpha;
             if (!showBody && bodyContainer != null)
                 bodyContainer.gameObject.SetActive(false);

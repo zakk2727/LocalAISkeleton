@@ -18,8 +18,10 @@ namespace ARIA.HUD
         public RectTransform RightDashboardsRoot { get; private set; }
         public RectTransform RearReserveRoot { get; private set; }
         public RectTransform LeftAdminRoot { get; private set; }
+        public RectTransform TradingWindowBody { get; private set; }
 
         private AriaHudFeatureManager _mgr;
+        private int _leftDockCount;
 
         private void Awake()
         {
@@ -43,15 +45,19 @@ namespace ARIA.HUD
 
             // 3. Build existing drawers onto the Front 3D Wall (FrontStationRoot)
             BuildSessionsDrawer(FrontStationRoot);
-            BuildTelemetryDrawer(FrontStationRoot);
             BuildTranscriptDrawer(FrontStationRoot);
-            BuildSubAgentDrawer(FrontStationRoot);
             BuildSubAgentTraceDrawer(FrontStationRoot);
+            BuildRightDrawerColumn(FrontStationRoot);
 
             // 4. Add placeholder headers on Right & Left walls so you can verify swiping immediately
             BuildStationPlaceholder(RightDashboardsRoot, "SECTOR 02 // STACK & GPU TELEMETRY");
-            BuildStationPlaceholder(LeftAdminRoot, "SECTOR 04 // SYSTEM ADMIN CONSOLE");
+            //BuildStationPlaceholder(LeftAdminRoot, "SECTOR 04 // SYSTEM ADMIN CONSOLE");
             BuildStationPlaceholder(RearReserveRoot, "SECTOR 03 // AUXILIARY BAY");
+
+            // Dockable window shell on Sector 04 (LeftAdminRoot) ready for Robinhood Agent MCP
+            var tradingWin = CreateDockableWindowOnParent(LeftAdminRoot, "RobinhoodSimWindow", "ROBINHOOD // AGENT MCP SIM", new Vector2(1080f, 660f), out RectTransform tradingBody);
+            TradingWindowBody = tradingBody;
+            _mgr.allDockableWindows.Add(tradingWin);
         }
 
         private RectTransform CreateStationCanvas(string stationName, float yawDegrees)
@@ -176,6 +182,32 @@ namespace ARIA.HUD
             _mgr.allPanels.Add(panel);
         }
 
+        private void BuildRightDrawerColumn(Transform parent)
+        {
+            var stackGo = new GameObject("RightColumnStack", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
+            stackGo.transform.SetParent(parent, false);
+
+            var rt = stackGo.GetComponent<RectTransform>();
+            rt.anchorMin = new Vector2(1f, 1f);
+            rt.anchorMax = new Vector2(1f, 1f);
+            rt.pivot = new Vector2(1f, 1f);
+            rt.anchoredPosition = new Vector2(-36f, -92f);
+            rt.sizeDelta = new Vector2(260f, 0f);
+
+            var vlg = stackGo.GetComponent<VerticalLayoutGroup>();
+            vlg.spacing = 12f; // Gap between Telemetry and Sub-Agents
+            vlg.childControlWidth = true;
+            vlg.childControlHeight = false; // Let HudCollapsiblePanel + LayoutElement drive height
+            vlg.childForceExpandWidth = true;
+            vlg.childForceExpandHeight = false;
+
+            stackGo.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+            // Build both drawers inside the stack
+            BuildTelemetryDrawer(stackGo.transform);
+            BuildSubAgentDrawer(stackGo.transform);
+        }
+
         private void BuildTelemetryDrawer(Transform parent)
         {
             var panel = CreateDrawerOnParent(parent, "TelemetryDrawer", "CONTEXT // TELEMETRY",
@@ -183,6 +215,10 @@ namespace ARIA.HUD
 
             var statsGo = new GameObject("StatsText", typeof(RectTransform), typeof(TextMeshProUGUI));
             statsGo.transform.SetParent(body, false);
+
+            var sLe = statsGo.AddComponent<LayoutElement>();
+            sLe.preferredHeight = 320f;
+
             var sRt = statsGo.GetComponent<RectTransform>();
             sRt.anchorMin = new Vector2(0f, 1f);
             sRt.anchorMax = new Vector2(1f, 1f);
@@ -210,6 +246,10 @@ namespace ARIA.HUD
         {
             var panel = CreateDrawerOnParent(parent, "SubAgentDrawer", "SUB-AGENTS // WORKERS",
                 new Vector2(1f, 1f), new Vector2(-36f, -424f), new Vector2(260f, 320f), out RectTransform body);
+
+            var le = panel.gameObject.AddComponent<LayoutElement>();
+            le.minHeight = 320f;
+            le.preferredHeight = 320f;
 
             CreateScrollArea(body, new Vector2(8f, 8f), new Vector2(-8f, -8f), out RectTransform workerContent);
             _mgr.subAgentsListContent = workerContent;
@@ -371,6 +411,73 @@ namespace ARIA.HUD
 
         // --- UI Primitives ---
 
+        public HudDockableWindow CreateDockableWindowOnParent(Transform parent, string name, string title, Vector2 expandedSize, out RectTransform bodyRt)
+        {
+            float dockY = -92f - (_leftDockCount * 40f);
+            _leftDockCount++;
+
+            GameObject root = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(HudDockableWindow));
+            root.transform.SetParent(parent, false);
+            root.GetComponent<Image>().color = AriaHudTheme.HeaderBg;
+            AddOutline(root, bright: true);
+
+            // Header Bar
+            GameObject header = new GameObject("Header", typeof(RectTransform), typeof(Image));
+            header.transform.SetParent(root.transform, false);
+            RectTransform hRt = header.GetComponent<RectTransform>();
+            hRt.anchorMin = new Vector2(0f, 1f);
+            hRt.anchorMax = new Vector2(1f, 1f);
+            hRt.pivot = new Vector2(0.5f, 1f);
+            hRt.anchoredPosition = Vector2.zero;
+            hRt.sizeDelta = new Vector2(0f, 32f);
+            header.GetComponent<Image>().color = AriaHudTheme.HeaderBgSolid;
+
+            GameObject titleGo = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI));
+            titleGo.transform.SetParent(header.transform, false);
+            RectTransform tRt = titleGo.GetComponent<RectTransform>();
+            tRt.anchorMin = Vector2.zero;
+            tRt.anchorMax = Vector2.one;
+            tRt.offsetMin = new Vector2(10f, 0f);
+            tRt.offsetMax = new Vector2(-84f, 0f);
+            TextMeshProUGUI tTmp = titleGo.GetComponent<TextMeshProUGUI>();
+            tTmp.fontSize = 11.5f;
+            tTmp.fontStyle = FontStyles.Bold;
+            tTmp.alignment = TextAlignmentOptions.MidlineLeft;
+            tTmp.overflowMode = TextOverflowModes.Ellipsis;
+            tTmp.color = AriaHudTheme.GoldPrimary;
+            tTmp.text = title; 
+            //tTmp.textWrappingMode = TextWrappingModes.NoWrap;
+
+            // Expand / Dock Button
+            Button toggleBtn = CreateButton(header.transform, "WindowToggleBtn", "[OPEN]",
+                new Vector2(1f, 0.5f), new Vector2(-6f, 0f), new Vector2(72f, 22f));
+            toggleBtn.GetComponent<RectTransform>().pivot = new Vector2(1f, 0.5f);
+
+            // Body Container
+            GameObject body = new GameObject("Body", typeof(RectTransform), typeof(CanvasGroup));
+            body.transform.SetParent(root.transform, false);
+            bodyRt = body.GetComponent<RectTransform>();
+            bodyRt.anchorMin = Vector2.zero;
+            bodyRt.anchorMax = Vector2.one;
+            bodyRt.offsetMin = Vector2.zero;
+            bodyRt.offsetMax = new Vector2(0f, -32f);
+
+            HudDockableWindow win = root.GetComponent<HudDockableWindow>();
+            win.windowTitle = title;
+            win.dockedAnchor = new Vector2(0f, 1f);
+            win.dockedPosition = new Vector2(36f, dockY);
+            win.dockedSize = new Vector2(300f, 32f);
+            win.expandedAnchor = new Vector2(0.5f, 0.5f);
+            win.expandedPosition = new Vector2(0f, -10f);
+            win.expandedSize = expandedSize;
+            win.bodyContainer = bodyRt;
+            win.bodyCanvasGroup = body.GetComponent<CanvasGroup>();
+            win.toggleLabel = toggleBtn.GetComponentInChildren<TextMeshProUGUI>();
+            toggleBtn.onClick.AddListener(win.Toggle);
+
+            return win;
+        }
+
         public HudCollapsiblePanel CreateDrawer(string name, string title, Vector2 anchor, Vector2 pos, Vector2 size, out RectTransform bodyRt)
         {
             return CreateDrawerOnParent(transform, name, title, anchor, pos, size, out bodyRt);
@@ -504,11 +611,12 @@ namespace ARIA.HUD
             return go.GetComponent<Button>();
         }
 
-        private void AddOutline(GameObject go)
+        private void AddOutline(GameObject go, bool bright = false)
         {
             Outline ol = go.AddComponent<Outline>();
-            ol.effectColor = AriaHudTheme.GoldBorder;
+            ol.effectColor = bright ? AriaHudTheme.GoldBorderBright : AriaHudTheme.GoldBorder;
             ol.effectDistance = new Vector2(1f, -1f);
         }
+
     }
 }

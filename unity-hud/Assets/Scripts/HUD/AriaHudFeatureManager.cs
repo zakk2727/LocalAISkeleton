@@ -39,6 +39,7 @@ namespace ARIA.HUD
         public Button stopButton;
         public TextMeshProUGUI muteButtonLabel;
         public List<HudCollapsiblePanel> allPanels = new List<HudCollapsiblePanel>();
+        public List<HudDockableWindow> allDockableWindows = new List<HudDockableWindow>();
 
         [Header("Sub-Agent Containers (Populated by Builder)")]
         public RectTransform subAgentsListContent;
