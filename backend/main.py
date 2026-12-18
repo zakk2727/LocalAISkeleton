@@ -79,6 +79,8 @@ async def lifespan(app: FastAPI):
     await mcp_manager.startup()
     SubAgentOrchestrator.register_with_mcp(mcp_manager)
     RobinhoodSimService.register_with_mcp(mcp_manager)
+    await RobinhoodSimService.sync_live_accounts_metadata()
+    asyncio.create_task(RobinhoodSimService.startup_historical_sync())
     yield
     if _TTS_HTTP_CLIENT and not _TTS_HTTP_CLIENT.is_closed:
         await _TTS_HTTP_CLIENT.aclose()
@@ -129,18 +131,22 @@ async def get_subagent_events(task_id: str):
     return {"task_id": task_id, "events": events}
 
 @app.get("/trading/account")
-async def get_trading_account(watchlist: Optional[str] = "NVDA,AAPL,TSLA,MSFT,SPY,BTC-USD"):
-    state = await RobinhoodSimService.get_account_state()
-    if watchlist:
-        syms = [s.strip().upper() for s in watchlist.split(",") if s.strip()]
-        state["quotes"] = await RobinhoodSimService.fetch_batch_rh_quotes(syms)
-    else:
-        state["quotes"] = {}
-    return state
-
-@app.get("/trading/orders")
-async def get_trading_orders(symbol: Optional[str] = None, limit: int = 25):
-    return {"orders": await RobinhoodSimService.get_order_history(symbol=symbol, limit=limit)}
+async def get_trading_account(account_id: str = "sim_mcp_default", symbols: Optional[str] = None):
+    state = await RobinhoodSimService.get_account_state(
+        account_id=account_id,
+        include_watchlist_quotes=(symbols is None),
+    )
+    if symbols is not None and isinstance(state, dict):
+        sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        held_syms = [p["symbol"] for p in state.get("positions", [])]
+        all_syms = list(dict.fromkeys(held_syms + sym_list))
+        quotes = await RobinhoodSimService.fetch_batch_rh_quotes(all_syms) if all_syms else {}
+        state["quotes"] = {
+            s: {"symbol": s, "sub_account": quotes[s]["sub_account"], "price": quotes[s]["price"]}
+            for s in sym_list
+            if s in quotes
+        }
+    return state or {"error": "Account state unavailable"}
 
 @app.post("/trading/order")
 async def post_manual_trading_order(payload: Dict):
@@ -170,6 +176,38 @@ async def test_mcp_tool(tool_name: str, payload: Dict = {}):
         return json.loads(raw)
     except Exception:
         return {"raw": raw}
+    
+@app.get("/trading/watchlists")
+async def get_trading_watchlists():
+    return {"watchlists": await RobinhoodSimService.get_all_watchlists()}
+
+@app.get("/trading/watchlists/{list_id}/items")
+async def get_trading_watchlist_items(list_id: str):
+    return {"list_id": list_id, "symbols": await RobinhoodSimService.get_watchlist_symbols(list_id)}
+
+@app.post("/trading/watchlist")
+async def post_trading_watchlist(payload: Dict):
+    return await RobinhoodSimService.modify_watchlist_by_id(
+        list_id=payload.get("list_id", "local_postgres"),
+        action=payload.get("action", "add"),
+        symbol=payload.get("symbol", ""),
+    )
+
+@app.get("/trading/historicals")
+async def get_trading_historicals(symbol: str, range: str = "1D"):
+    return await RobinhoodSimService.get_symbol_historicals(symbol=symbol, range_key=range)
+
+@app.get("/trading/orders")
+async def get_trading_orders(symbol: Optional[str] = None, executor_type: Optional[str] = None, limit: int = 50,):
+    return {"orders": await RobinhoodSimService.get_order_history(symbol=symbol, executor_type=executor_type, limit=limit)}
+
+@app.get("/trading/analytics")
+async def get_trading_analytics(account_id: str = "sim_mcp_default"):
+    return await RobinhoodSimService.get_analytics_summary(account_id=account_id)
+
+@app.get("/trading/scanner")
+async def get_trading_scanner():
+    return await RobinhoodSimService.get_scanner_snapshot()
 
 async def _transcribe_wav_bytes(audio_bytes: bytes, filename: str = "mic.wav") -> str:
     client = _get_tts_client()

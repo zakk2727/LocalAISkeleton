@@ -11,6 +11,7 @@ from adapters.adapter import Adapter
 from core.database import db
 from dotenv import load_dotenv
 from mcp_manager import MCPToolManager
+from trading.robinhood_sim import RobinhoodSimService
 
 _active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar(
     "_active_orchestrator", default=None
@@ -40,6 +41,19 @@ SUBAGENT_PROFILES = {
         "You are a Log & Data Analyst Sub-Agent. Inspect bulky logs or datasets, share root-cause findings via "
         "publish_agent_message, and return only actionable bullet points."
     ),
+    "quant": {
+       "max_steps": 14,
+       "default_budget_tokens": 12000,
+       "system_prompt": (
+           "You are an ARIA autonomous quantitative trading sub-agent operating strictly in the "
+           "SIMULATED paper-trading sandbox ('sim_mcp_default'). "
+           "Use Robinhood read tools (get_equity_quotes, get_crypto_quotes, get_equity_historicals, "
+           "get_equity_fundamentals, get_equity_technical_indicators) for live market analysis, "
+           "and execute paper trades ONLY via sim_place_order with a clear, data-backed rationale. "
+           "Never attempt live brokerage order placement. Equities use RHS buying power; crypto pairs "
+           "(-USD) use RHC crypto buying power."
+       ),
+   },
 }
 
 SUBAGENT_ROLE_EFFORT: Dict[str, str] = {
@@ -725,6 +739,10 @@ class SubAgentOrchestrator:
         started_ts = self._worker_meta.get(task_id, {}).get(
             "started_ts", time.monotonic()
         )
+        
+        session_token = RobinhoodSimService.bind_session(self.session)
+        sub_token = RobinhoodSimService.bind_subagent(task_id, agent_role)
+        proc_token = RobinhoodSimService.bind_process(executor_type="SUBAGENT", process_name=f"worker:{agent_role}",task_description=objective[:160],)
 
         def elapsed_ms() -> int:
             return int((time.monotonic() - started_ts) * 1000)
@@ -1021,6 +1039,10 @@ class SubAgentOrchestrator:
                 )
         finally:
             _active_worker_ctx.reset(ctx_token)
+            RobinhoodSimService.reset_subagent(sub_token)
+            RobinhoodSimService.reset_process(proc_token)
+            RobinhoodSimService.reset_subagent(sub_token)
+            RobinhoodSimService.reset_session(session_token)
                 
     async def cancel_worker(self, task_id: str) -> bool:
         task = self.active_workers.get(task_id)

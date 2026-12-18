@@ -4941,10 +4941,10 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 051cf5292d438b74aa0f8adcd533f0cb, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaTradingSimController
-  panelsBuilder: {fileID: 0}
-  featureManager: {fileID: 0}
-  startingCash: 25000
-  tickInterval: 1.5
+  panelsBuilder: {fileID: 1792367754}
+  featureManager: {fileID: 1792367755}
+  backendBaseUrl: http://localhost:8001
+  pollIntervalSeconds: 5
 --- !u!1 &1886668517
 GameObject:
   m_ObjectHideFlags: 0
@@ -7617,6 +7617,7 @@ MonoBehaviour:
   contextTelemetryText: {fileID: 0}
   coreVisualizer: {fileID: 1744636673}
   featureManager: {fileID: 1792367755}
+  _isReasoning: 0
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

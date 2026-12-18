@@ -70,6 +70,7 @@
     <Compile Include="Assets\Scripts\Audio\AriaVoiceRecorder.cs" />
     <Compile Include="Assets\Scripts\AriaHudFrame.cs" />
     <Compile Include="Assets\Scripts\HUD\AriaHudPanelsBuilder.cs" />
+    <Compile Include="Assets\Scripts\HUD\HudLineChartGraphic.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="Assets\TextMesh Pro\Shaders\TMPro.cginc" />
