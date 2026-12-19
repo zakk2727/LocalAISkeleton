@@ -137,14 +137,8 @@ namespace ARIA.HUD
         private void AddAsset(string sym, float seedPrice)
         {
             if (_assets.Exists(a => a.symbol == sym)) return;
-            _assets.Add(new SimAsset
-            {
-                symbol = sym,
-                price = seedPrice,
-                openPrice = seedPrice,
-                shares = 0f,
-                avgCost = 0f
-            });
+            var a = new SimAsset { symbol = sym, price = seedPrice, openPrice = seedPrice, shares = 0f, avgCost = 0f };
+            _assets.Add(a);
         }
 
         private void BuildTradingTerminalUI(RectTransform body)

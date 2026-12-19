@@ -430,6 +430,7 @@ class AgentSession:
         self.tts_enabled: bool = True
         self.send_lock = asyncio.Lock()
         self._meta_task: Optional[asyncio.Task] = None
+        self.active_tools: List[Dict] = list(mcp_manager.openai_tools)
 
         self.orchestrator = SubAgentOrchestrator(self, mcp_manager)
     
@@ -456,7 +457,12 @@ class AgentSession:
 
                 # Calculate fixed overhead (system prompt + MCP tool JSON schemas)
                 sys_prompt = load_aria_system_prompt()
-                tools_blob = json.dumps(mcp_manager.openai_tools) if mcp_manager.openai_tools else ""
+                #tools_blob = json.dumps(mcp_manager.openai_tools) if mcp_manager.openai_tools else ""
+                #overhead_tokens = await self._count_tokens_exact(
+                #    f"{sys_prompt}\n{tools_blob}", model_name
+                #)
+                
+                tools_blob = json.dumps(self.active_tools) if self.active_tools else ""
                 overhead_tokens = await self._count_tokens_exact(
                     f"{sys_prompt}\n{tools_blob}", model_name
                 )
@@ -967,6 +973,7 @@ class AgentSession:
         self.active_completion_id = None
         orch_token = self.orchestrator.bind_context()
         trade_token = RobinhoodSimService.bind_session(self)
+        tool_token = MCPToolManager.bind_session(self)
         max_passes = 25
 
         try:
@@ -1027,7 +1034,7 @@ class AgentSession:
                 async for event in Adapter.call_llm_events(
                     model_name=model_name,
                     messages=messages_snapshot,
-                    tools=mcp_manager.openai_tools,
+                    tools=self.active_tools,
                     reasoning_control=True,
                     reasoning_effort=current_effort,
                 ):
@@ -1233,6 +1240,7 @@ class AgentSession:
                 await self.emit("error", message=str(exc))
         finally:
             RobinhoodSimService.reset_session(trade_token)
+            MCPToolManager.reset_session(tool_token)
             self.orchestrator.reset_context(orch_token)
             if not is_detached():
                 self.active_completion_id = None

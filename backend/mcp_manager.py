@@ -1,13 +1,16 @@
 import json
 import os
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Callable, Awaitable
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
 
 CUSTOM_TOOLS_PATH = Path("/ai-platform/models/custom_tools.json")
+
+_active_tool_session: ContextVar[Optional[Any]] = ContextVar("_active_tool_session", default=None)
 
 BLOCKED_LIVE_TRADING_TOOLS = {
     "place_equity_order",
@@ -21,6 +24,53 @@ BLOCKED_LIVE_TRADING_TOOLS = {
     "cancel_option_exercise",
     "exercise_option",
 }
+
+DISCOVER_TOOLS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "discover_tools",
+        "description": (
+            "Search and mount deferred MCP tools into the current session on demand "
+            "(e.g. Robinhood quotes, watchlists, historicals, fundamentals, or sim paper-trading tools). "
+            "Call this first when you need external capabilities not yet in your tool list."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords for the needed tools (e.g. 'equity quotes historicals', 'watchlist', 'sim order').",
+                },
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server filter (e.g. 'robinhood-trading').",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+def _compact_schema_for_llamacpp(schema: dict) -> dict:
+        """Normalize MCP JSON schemas and trim verbose descriptions to save context tokens."""
+        if not isinstance(schema, dict):
+            return schema
+        out = {}
+        for k, v in schema.items():
+            if k == "additionalProperties":
+                continue
+            if k == "description" and isinstance(v, str):
+                out[k] = v[:120].strip()
+            elif k == "type" and isinstance(v, list):
+                non_null = [t for t in v if t != "null"]
+                out[k] = non_null[0] if non_null else "string"
+            elif isinstance(v, dict):
+                out[k] = _compact_schema_for_llamacpp(v)
+            elif isinstance(v, list):
+                out[k] = [_compact_schema_for_llamacpp(i) if isinstance(i, dict) else i for i in v]
+            else:
+                out[k] = v
+        return out
 
 class MCPToolManager:
     _instance = None
@@ -40,9 +90,21 @@ class MCPToolManager:
         self.tool_to_server: dict[str, str] = {}
         self.local_handlers: dict[str, Callable[[str], Awaitable[str]]] = {}
         self.openai_tools: list[dict] = []
+        self._catalog: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def bind_session(session: Any):
+        return _active_tool_session.set(session)
+
+    @staticmethod
+    def reset_session(token) -> None:
+        if token is not None:
+            _active_tool_session.reset(token)
 
     async def startup(self):
         """Read custom_tools.json, connect to each MCP server, and cache tool schemas."""
+        self.register_virtual_tool(DISCOVER_TOOLS_SCHEMA, self._handle_discover_tools, eager=True)
+        
         if not CUSTOM_TOOLS_PATH.exists():
             print(f"Warning: {CUSTOM_TOOLS_PATH} not found.")
             return
@@ -80,22 +142,37 @@ class MCPToolManager:
                         continue
 
                     self.tool_to_server[tool.name] = server_name
-                    self.openai_tools = [
-                        t for t in self.openai_tools if t.get("function", {}).get("name") != tool.name
-                    ]
-                    self.openai_tools.append({
+                    
+                    compact_schema = {
                         "type": "function",
                         "function": {
                             "name": tool.name,
-                            "description": tool.description or "",
-                            "parameters": tool.input_schema or {"type": "object", "properties": {}},
+                            "description": (tool.description or "")[:160].strip(),
+                            "parameters": _compact_schema_for_llamacpp(
+                                tool.input_schema or {"type": "object", "properties": {}}
+                            ),
                         },
-                    })
+                    }
+                    self._catalog[tool.name] = {
+                        "server": server_name,
+                        "schema": compact_schema,
+                    }
+                    
+                    # Eager-load core ARIA-tools at startup; defer large servers like robinhood-trading
+                    if server_name == "ARIA-tools":
+                        self.openai_tools = [
+                            t for t in self.openai_tools if t.get("function", {}).get("name") != tool.name
+                        ]
+                        self.openai_tools.append(compact_schema)
+                        
                 print(f"Connected MCP server '{server_name}' ({len(tools_response.tools)} tools).")
             except Exception as e:
                 print(f"Error connecting MCP server '{server_name}': {e}")
 
-        print(f"Loaded {len(self.openai_tools)} total MCP tools: {list(self.tool_to_server.keys())}")
+        print(
+            f"Startup MCP tools eager-loaded: {len(self.openai_tools)} | "
+            f"Total cataloged: {len(self._catalog)}"
+        )
 
     async def shutdown(self):
         await self.exit_stack.aclose()
@@ -104,13 +181,61 @@ class MCPToolManager:
         self,
         schema: dict,
         handler: Callable[[str], Awaitable[str]],
+        eager: bool = True,
     ) -> None:
         """Register or update an in-process tool inside the unified MCP registry."""
         name = schema["function"]["name"]
         self.local_handlers[name] = handler
-        # Avoid duplicate schemas if re-registered across sessions
-        self.openai_tools = [t for t in self.openai_tools if t.get("function", {}).get("name") != name]
-        self.openai_tools.append(schema)
+        self._catalog[name] = {
+            "server": "virtual",
+            "schema": schema,
+        }
+        if eager:
+            self.openai_tools = [t for t in self.openai_tools if t.get("function", {}).get("name") != name]
+            self.openai_tools.append(schema)
+
+    def search_catalog(self, query: str = "", server: Optional[str] = None, limit: int = 8) -> List[Dict[str, Any]]:
+        tokens = [t.lower() for t in query.split() if t.strip()]
+        scored = []
+        for name, entry in self._catalog.items():
+            if server and entry["server"] != server:
+                continue
+            fn = entry["schema"]["function"]
+            haystack = f"{name} {fn.get('description', '')} {entry['server']}".lower()
+            score = sum(2 if tok in name.lower() else 1 for tok in tokens if tok in haystack) if tokens else 1
+            if score > 0:
+                scored.append((score, entry["schema"]))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [s[1] for s in scored[: max(1, min(limit, 12))]]
+
+    def get_schemas_by_names(self, names: List[str]) -> List[Dict[str, Any]]:
+        return [self._catalog[n]["schema"] for n in names if n in self._catalog]
+
+    async def _handle_discover_tools(self, raw_arguments: str) -> str:
+        args = json.loads(raw_arguments or "{}")
+        query = args.get("query", "")
+        server = args.get("server")
+        matches = self.search_catalog(query=query, server=server, limit=8)
+
+        session = _active_tool_session.get()
+        if session is not None and hasattr(session, "active_tools"):
+            existing = {t.get("function", {}).get("name") for t in session.active_tools}
+            for m in matches:
+                m_name = m.get("function", {}).get("name")
+                if m_name and m_name not in existing:
+                    session.active_tools.append(m)
+                    existing.add(m_name)
+
+        return json.dumps({
+            "loaded_tools": [
+                {
+                    "name": m["function"]["name"],
+                    "description": m["function"].get("description", ""),
+                }
+                for m in matches
+            ],
+            "note": "These tools are now mounted in your current session and ready to call.",
+        })
 
     def is_known_tool(self, name: str) -> bool:
         return name in self.local_handlers or name in self.tool_to_server

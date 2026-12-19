@@ -1234,6 +1234,16 @@ class RobinhoodSimService:
 
         sub_acct = "crypto" if _is_crypto_symbol(sym) else "equity"
         cash_col = "crypto_cash_balance" if sub_acct == "crypto" else "equity_cash_balance"
+        
+        # Use realistic bid/ask spread fills for MARKET orders when available
+        if order_type == "LIMIT" and limit_price:
+            fill_price = float(limit_price)
+        elif side_up == "BUY" and (quote.get("ask_price") or 0) > 0:
+            fill_price = float(quote["ask_price"])
+        elif side_up == "SELL" and (quote.get("bid_price") or 0) > 0:
+            fill_price = float(quote["bid_price"])
+        else:
+            fill_price = float(quote["price"])
 
         quote = await cls.fetch_live_rh_quote(sym)
         fill_price = (
@@ -1631,6 +1641,68 @@ class RobinhoodSimService:
         return {"rows": scanner_rows}
     
     @classmethod
+    async def check_risk_guardrails(
+        cls,
+        conn,
+        account_id: str,
+        sub_account: str,
+        symbol: str,
+        side: str,
+        notional: float,
+        cur_shares: float,
+        fill_price: float,
+        total_equity: float,
+        starting_total: float,
+        max_position_pct: float = 0.25,
+        cooldown_seconds: int = 300,
+        max_daily_loss_pct: float = 0.03,
+    ) -> Optional[str]:
+        """Return a rejection reason string if any risk rule is violated, else None."""
+        # 1. Anti-churn cooldown check (prevent flipping BUY->SELL or SELL->BUY within 5 mins)
+        last_order = await conn.fetchrow(
+            """
+            SELECT side, created_at FROM public.trading_orders
+            WHERE account_id = $1 AND symbol = $2
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            account_id,
+            symbol,
+        )
+        if last_order and last_order["side"] != side:
+            age_sec = (datetime.now(timezone.utc) - last_order["created_at"]).total_seconds()
+            if age_sec < cooldown_seconds:
+                wait_s = int(cooldown_seconds - age_sec)
+                return f"Anti-churn cooldown active on {symbol} ({wait_s}s remaining before reversing side)"
+
+        # 2. Max single-symbol concentration limit on BUY orders
+        if side == "BUY" and total_equity > 0:
+            projected_val = (cur_shares * fill_price) + notional
+            conc_pct = projected_val / total_equity
+            if conc_pct > max_position_pct:
+                return (
+                    f"Concentration limit exceeded for {symbol}: "
+                    f"{conc_pct*100:.1f}% > {max_position_pct*100:.0f}% max portfolio weight"
+                )
+
+        # 3. Daily realized loss circuit breaker
+        today_realized = await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(realized_pnl), 0)
+            FROM public.trading_orders
+            WHERE account_id = $1 AND created_at >= date_trunc('day', now())
+            """,
+            account_id,
+        )
+        if starting_total > 0 and float(today_realized) <= -(starting_total * max_daily_loss_pct):
+            await conn.execute(
+                "UPDATE public.trading_accounts SET trading_enabled = false WHERE account_id = $1",
+                account_id,
+            )
+            return f"Daily drawdown circuit breaker tripped (${float(today_realized):,.2f} realized loss today). Trading halted."
+
+        return None
+    
+    @classmethod
     def register_with_mcp(cls, mcp_manager: MCPToolManager) -> None:
         cls._mcp = mcp_manager
 
@@ -1705,5 +1777,6 @@ class RobinhoodSimService:
             mcp_manager.register_virtual_tool(
                 schema,
                 lambda raw_args, name=t_name: _dispatch(name, raw_args),
+                eager=False,
             )
     
