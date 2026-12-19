@@ -1124,7 +1124,13 @@ class RobinhoodSimService:
                 account_id,
             )
             if not acct:
-                return {"error": f"Account '{account_id}' not found"}
+                await cls.ensure_schema()
+                acct = await conn.fetchrow(
+                    "SELECT * FROM public.trading_accounts WHERE account_id = $1",
+                    account_id,
+                )
+                if not acct:
+                    return {"error": f"Account '{account_id}' not found"}
 
             pos_rows = await conn.fetch(
                 """
@@ -1480,9 +1486,9 @@ class RobinhoodSimService:
         if not db.pool:
             return {"error": "Database pool unavailable"}
 
-        acct_state = await cls.get_account_state(
-            account_id=account_id, include_watchlist_quotes=False
-        )
+        acct_state = await cls.get_account_state(account_id=account_id, include_watchlist_quotes=False)
+        if not acct_state:
+            return {"error": f"Account '{account_id}' not found or DB pool uninitialized"}
         if "error" in acct_state:
             return acct_state
 
@@ -1534,13 +1540,17 @@ class RobinhoodSimService:
             entry["closed_trades"] += 1
             entry["realized_pnl"] = round(entry["realized_pnl"] + float(r["realized_pnl"]), 2)
 
+        total_eq = float(acct_state.get("total_equity") or 0.0)
+        unreal_pnl = float(acct_state.get("unrealized_pnl") or 0.0)
+        ret_pct = float(acct_state.get("total_return_pct") or 0.0)
+
         return {
             "account_id": account_id,
-            "total_equity": acct_state["total_equity"],
-            "total_return_pct": acct_state["total_return_pct"],
-            "unrealized_pnl": acct_state["unrealized_pnl"],
+            "total_equity": total_eq,
+            "total_return_pct": ret_pct,
+            "unrealized_pnl": unreal_pnl,
             "realized_pnl": round(realized_total, 2),
-            "net_pnl": round(realized_total + acct_state["unrealized_pnl"], 2),
+            "net_pnl": round(realized_total + unreal_pnl, 2),
             "total_orders": int(total_orders or 0),
             "closed_trades": closed_count,
             "win_rate_pct": win_rate,

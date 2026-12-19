@@ -13,6 +13,8 @@ namespace ARIA.HUD
 {
     public class AriaHudFeatureManager : MonoBehaviour
     {
+        #region HEADERS
+
         [Header("Connection Lockout")]
         public CanvasGroup interactiveHudGroup;
 
@@ -53,6 +55,10 @@ namespace ARIA.HUD
 
         [Header("Robinhood Agent Trading")]
         [SerializeField] private AriaTradingSimController tradingSim;
+
+        #endregion
+
+        #region OTHER VARIABLES AND CLASSES
 
         public string ActiveSessionId { get; private set; }
         public string SelectedModelName
@@ -103,6 +109,8 @@ namespace ARIA.HUD
             public TextMeshProUGUI contentText;
             public StringBuilder contentBuffer = new StringBuilder();
         }
+
+        #endregion
 
         private void Start()
         {
@@ -1157,6 +1165,8 @@ namespace ARIA.HUD
             }
         }
 
+        #region SERIALIZABLE CLASSES
+
         [Serializable] private class OutgoingPromptPayload { public string type; public string session_id; public string prompt; public string model_name; public string reasoning_effort; public string image_url; public string file_path; public string file_name; }
         [Serializable] private class CompactPayload { public string type; public string session_id; public string model_name; }
         [Serializable] private class SwitchSessionPayload { public string type; public string session_id; }
@@ -1188,6 +1198,8 @@ namespace ARIA.HUD
         [Serializable] public class SubAgentTaskEventsResponse { public string task_id; public List<SubAgentTaskEventItem> events = new List<SubAgentTaskEventItem>(); }
         [Serializable] private class CancelSubAgentCommand { public string type = "cancel_subagent"; public string task_id; }
         [Serializable] private class SyncSubAgentsCommand { public string type = "sync_subagents"; public string session_id; }
+
+        #endregion
     }
 
     public class SubAgentNodeView : MonoBehaviour

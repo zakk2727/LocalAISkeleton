@@ -42,17 +42,7 @@ namespace ARIA.HUD
         private RectTransform _fileListContent;
         private string _currentDirectory;
 
-        [Serializable]
-        private class UploadResponse
-        {
-            public string filename;
-            public string saved_path;
-            public string mime_type;
-            public int size_bytes;
-            public string kind;
-            public string extracted_text;
-            public string image_data_url;
-        }
+        [Serializable] private class UploadResponse { public string filename; public string saved_path; public string mime_type; public int size_bytes; public string kind; public string extracted_text; public string image_data_url; }
 
         private void Start()
         {
@@ -272,8 +262,7 @@ namespace ARIA.HUD
 
         private void AddShortcutButton(Transform parent, string label, float xPos, UnityEngine.Events.UnityAction onClick)
         {
-            Button btn = panelsBuilder.CreateButton(parent, $"Shortcut_{label}", label,
-                new Vector2(0f, 1f), new Vector2(xPos, -42f), new Vector2(110f, 26f));
+            Button btn = panelsBuilder.CreateButton(parent, $"Shortcut_{label}", label, new Vector2(0f, 1f), new Vector2(xPos, -42f), new Vector2(110f, 26f));
             btn.GetComponent<RectTransform>().pivot = new Vector2(0f, 1f);
             btn.onClick.AddListener(onClick);
         }
@@ -430,7 +419,7 @@ namespace ARIA.HUD
                 }
                 else
                 {
-                    ShowBadge($"<color=#FF6B4A>UPLOAD FAILED:</color> {req.error}");
+                    ShowBadge($"<color={AriaHudTheme.HexErrorSoft}>UPLOAD FAILED:</color> {req.error}");
                 }
             }
         }
