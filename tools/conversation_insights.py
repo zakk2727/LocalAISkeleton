@@ -74,23 +74,32 @@ def log(msg):
     except OSError:
         pass
 
-
-def ledger_start(task, notes=""):
+def ledger_start(task, notes="", session_id=None):
     with ms.pg_session() as cur:
         cur.execute(
-            "INSERT INTO agent_task_ledger (task, status, notes) VALUES (%s,'running',%s) RETURNING id",
-            (task, notes),
+            """INSERT INTO agent_task_ledger
+               (session_id, agent_role, objective, status, current_step, progress_pct, result_summary)
+               VALUES (%s::uuid, %s, %s, 'running', %s, 0, %s)
+               RETURNING task_id""",
+            (session_id, "summarizer", task, notes or task, notes),
         )
-        return cur.fetchone()[0]
-
+        return str(cur.fetchone()[0])
 
 def ledger_update(lid, status, notes):
+    is_done = status in ("done", "completed", "failed", "cancelled", "pass", "fail")
+    pct = 100 if status in ("done", "completed", "pass") else 0
     with ms.pg_session() as cur:
         cur.execute(
-            "UPDATE agent_task_ledger SET status=%s, notes=%s, updated_at=now() WHERE id=%s",
-            (status, notes, lid),
+            """UPDATE agent_task_ledger
+               SET status=%s,
+                   current_step=%s,
+                   progress_pct=%s,
+                   result_summary=%s,
+                   updated_at=now(),
+                   completed_at=CASE WHEN %s THEN now() ELSE completed_at END
+               WHERE task_id=%s::uuid""",
+            (status, notes, pct, notes, is_done, lid),
         )
-
 
 def update_checkpoint(summary):
     path = CFG["checkpoint"]
@@ -112,7 +121,7 @@ def update_checkpoint(summary):
 
 # ---------- transcript ----------
 
-def list_sessions(only_unextracted: bool = True):
+def list_sessions(only_unextracted: bool = True, min_turns: int = 2):
     with ms.pg_session() as cur:
         if only_unextracted:
             cur.execute(
@@ -123,15 +132,35 @@ def list_sessions(only_unextracted: bool = True):
                        WHERE up.conversation_id = c.session_id
                          AND up.source = 'conversation_insights'
                    )
-                   ORDER BY c.started_at"""
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_task_ledger atl
+                       WHERE atl.session_id = c.session_id
+                         AND atl.objective = 'conversation_insights.session'
+                         AND atl.status = 'done'
+                   )
+                   AND (
+                       SELECT COUNT(*) FROM conversation_turns ct
+                       WHERE ct.session_id = c.session_id
+                         AND ct.role IN ('user', 'assistant')
+                         AND COALESCE(TRIM(ct.content), '') != ''
+                   ) >= %s
+                   ORDER BY c.started_at""",
+                (min_turns,),
             )
         else:
             cur.execute(
-                "SELECT session_id, name, user_id, started_at FROM conversations ORDER BY started_at"
+                """SELECT c.session_id, c.name, c.user_id, c.started_at
+                   FROM conversations c
+                   WHERE (
+                       SELECT COUNT(*) FROM conversation_turns ct
+                       WHERE ct.session_id = c.session_id
+                         AND ct.role IN ('user', 'assistant')
+                         AND COALESCE(TRIM(ct.content), '') != ''
+                   ) >= %s
+                   ORDER BY c.started_at""",
+                (min_turns,),
             )
         return cur.fetchall()
-
-
 
 def resolve_session(prefix):
     with ms.pg_session() as cur:
@@ -402,6 +431,17 @@ async def cmd_extract(args):
             total_stored += len(r["stored"])
             total_skipped += len(r["skipped"])
             total_cand += r["candidates"]
+            if not args.dry_run and not r.get("error"):
+                s_lid = ledger_start(
+                    "conversation_insights.session",
+                    f"candidates={r['candidates']} stored={len(r['stored'])}",
+                    session_id=sid,
+                )
+                ledger_update(
+                    s_lid,
+                    "done",
+                    f"candidates={r['candidates']} stored={len(r['stored'])} skips={len(r['skipped'])}",
+                )
             log(
                 f"extract {sid[:8]}: candidates={r['candidates']} stored={len(r['stored'])} "
                 f"dedup_skips={len(r['skipped'])} chunks={r['chunks']}"

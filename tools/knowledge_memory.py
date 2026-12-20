@@ -507,13 +507,15 @@ async def episodic_memory_recall(
 _FENCED_BLOCK_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
 _YAML_TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$")
 _INI_SECTION_RE = re.compile(r"^\[([^\]]+)\]\s*(?:#.*)?$")
+_BRACE_DECL_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?"
+    r"(?:public|private|protected|internal|static|abstract|sealed|virtual|override|async|readonly|partial|\s)*"
+    r"(?:class|struct|interface|enum|record|namespace|function|const\s+[A-Za-z0-9_$]+\s*=\s*(?:async\s*)?\(|"
+    r"(?:[A-Za-z0-9_<>\[\], ?]+\s+)+[A-Za-z0-9_]+\s*\()"
+)
 
 
-def _split_lines_with_overlap(
-    text: str,
-    chunk_size: int = 900,
-    overlap: int = 150,
-) -> list[str]:
+def _split_lines_with_overlap(text: str, chunk_size: int = 900, overlap: int = 150,) -> list[str]:
     """Split text cleanly along line boundaries while maintaining line overlap."""
     lines = text.splitlines()
     if not lines:
@@ -789,6 +791,57 @@ def _chunk_markdown_recursive(
                 chunks.append({"section_title": title, "text": piece})
     return chunks
 
+def _chunk_brace_code(
+    text: str,
+    chunk_size: int = 900,
+    overlap: int = 150,
+) -> list[dict[str, Any]]:
+    """Split C#, TypeScript, and JavaScript files along top-level class/method/function declarations."""
+    lines = text.splitlines()
+    if not lines:
+        return []
+
+    sections: list[tuple[str, list[str]]] = []
+    current_title = "imports-and-top-level"
+    buf: list[str] = []
+    brace_depth = 0
+
+    for line in lines:
+        stripped = line.strip()
+        # Detect top-level or class-member declarations (depth 0 or 1 inside namespace/class)
+        if brace_depth <= 1 and stripped and not stripped.startswith(("//", "/*", "*", "using ", "import ")):
+            if _BRACE_DECL_RE.match(line):
+                if buf and any(x.strip() for x in buf):
+                    sections.append((current_title, buf))
+                    buf = []
+                # Clean signature up to '{' or '(' for readable section_title
+                sig = stripped.split("{", 1)[0].strip()
+                current_title = sig[:80] if sig else "declaration"
+
+        buf.append(line)
+        brace_depth += line.count("{") - line.count("}")
+        if brace_depth < 0:
+            brace_depth = 0
+
+    if buf and any(x.strip() for x in buf):
+        sections.append((current_title, buf))
+
+    chunks: list[dict[str, Any]] = []
+    for title, sec_lines in sections:
+        sec_text = "\n".join(sec_lines).strip()
+        if not sec_text:
+            continue
+        if len(sec_text) <= chunk_size:
+            chunks.append({"section_title": title, "text": sec_text})
+        else:
+            for idx, piece in enumerate(
+                _split_lines_with_overlap(sec_text, chunk_size=chunk_size, overlap=overlap),
+                start=1,
+            ):
+                sec_name = title if idx == 1 else f"{title} (part {idx})"
+                chunks.append({"section_title": sec_name, "text": piece})
+    return chunks
+
 def _chunk_file_content(
     text: str,
     file_path: Path,
@@ -799,6 +852,8 @@ def _chunk_file_content(
     ext = file_path.suffix.lower()
     if ext == ".py":
         return _chunk_python_ast(text, chunk_size=chunk_size, overlap=overlap)
+    if ext in (".cs", ".ts", ".tsx", ".js", ".mjs", ".cjs"):
+        return _chunk_brace_code(text, chunk_size=chunk_size, overlap=overlap)
     if ext in (".yml", ".yaml", ".ini", ".toml"):
         return _chunk_yaml_or_ini(text, ext=ext, chunk_size=chunk_size, overlap=overlap)
     return _chunk_markdown_recursive(text, chunk_size=chunk_size, overlap=overlap)
@@ -810,16 +865,35 @@ async def kb_ingest_path(
     chunk_size: int = 900,
     overlap: int = 150,
     force: bool = False,
+    extensions: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Ingest a file or directory into `knowledge_base` using format-aware chunking."""
     p = Path(target_path)
     if not p.exists():
         return {"error": f"Path does not exist: {target_path}"}
 
-    allowed_exts = {".md", ".txt", ".py", ".json", ".yml", ".yaml", ".sh", ".sql", ".ini", ".toml"}
+    default_exts = {
+        ".md", ".txt", ".py", ".json", ".yml", ".yaml", ".sh", ".sql", ".ini", ".toml",
+        ".cs", ".ts", ".tsx", ".js", ".mjs", ".cjs",
+    }
+    skip_dirs = {
+        "node_modules", "__pycache__", ".git", ".next", "dist", "build", "bin", "obj", ".venv", "venv",
+    }
+    
+    if extensions:
+        allowed_exts = {
+            e.lower() if e.startswith(".") else f".{e.lower()}"
+            for e in extensions
+            if e and e.strip()
+        }
+    else:
+        allowed_exts = default_exts
+
     files = [p] if p.is_file() else [
         f for f in sorted(p.rglob("*"))
-        if f.is_file() and f.suffix.lower() in allowed_exts
+        if f.is_file()
+        and f.suffix.lower() in allowed_exts
+        and not any(part in skip_dirs for part in f.relative_to(p).parts)
     ]
 
     col = CFG["collections"]["knowledge_base"]
@@ -1072,7 +1146,7 @@ async def _run_cli(args) -> Any:
         if args.cmd == "episodic-recall":
             return await episodic_memory_recall(args.query, session_id=args.session_id, role=args.role, top_k=args.top_k)
         if args.cmd == "kb-ingest":
-            return await kb_ingest_path(args.path, domain=args.domain, sub_domain=args.sub_domain, force=args.force)
+            return await kb_ingest_path(args.path, domain=args.domain, sub_domain=args.sub_domain, force=args.force, extensions=args.ext,)
         if args.cmd == "kb-search":
             return await kb_search(args.query, domain=args.domain, sub_domain=args.sub_domain, top_k=args.top_k)
         if args.cmd == "episodic-backfill":
@@ -1108,6 +1182,7 @@ def main() -> None:
     p.add_argument("path")
     p.add_argument("--domain", default="general")
     p.add_argument("--sub-domain", default="general")
+    p.add_argument("--ext", nargs="+", default=None, help="Optional file extensions to include (e.g., --ext .py .sql)")
     p.add_argument("--force", action="store_true")
 
     p = sub.add_parser("kb-search")

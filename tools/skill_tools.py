@@ -6,7 +6,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import docker
 import psutil
@@ -189,6 +189,7 @@ async def kb_ingest_path(
     chunk_size: int = 1200,
     overlap: int = 200,
     force: bool = False,
+    extensions: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Ingest a file or directory inside /ai-platform into the static Qdrant `knowledge_base`.
 
@@ -203,6 +204,7 @@ async def kb_ingest_path(
         chunk_size=chunk_size,
         overlap=overlap,
         force=force,
+        extensions=extensions,
     )
 
 @mcp.tool()

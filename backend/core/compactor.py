@@ -12,8 +12,8 @@ class ContextCompactor:
     def __init__(
         self,
         default_max_ctx: int = 65536,
-        trigger_ratio: float = 0.78,   # Start compacting at 78% capacity (~51.1k / 65.5k)
-        target_ratio: float = 0.55,    # Aim to bring context down to 55% (~36.0k / 65.5k)
+        trigger_ratio: float = 0.78,   # Start compacting at 78% capacity
+        target_ratio: float = 0.55,    # Aim to bring context down to 55%
         hot_window_size: int = 4,      # Keep last 4 messages verbatim
         force: bool = False,
     ):

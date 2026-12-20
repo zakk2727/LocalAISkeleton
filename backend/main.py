@@ -79,7 +79,7 @@ async def lifespan(app: FastAPI):
     await mcp_manager.startup()
     SubAgentOrchestrator.register_with_mcp(mcp_manager)
     RobinhoodSimService.register_with_mcp(mcp_manager)
-    await RobinhoodSimService.sync_live_accounts_metadata()
+    #await RobinhoodSimService.sync_live_accounts_metadata()
     asyncio.create_task(RobinhoodSimService.startup_historical_sync())
     yield
     if _TTS_HTTP_CLIENT and not _TTS_HTTP_CLIENT.is_closed:
@@ -438,9 +438,7 @@ class AgentSession:
         if getattr(self, "_meta_task", None) and not self._meta_task.done():
             return
 
-        model_name = self.active_model_name or (
-            settings.instances[0].name if settings.instances else "ARIA-27B-Multimodal"
-        )
+        model_name = self.active_model_name or (settings.instances[0].name if settings.instances else "ARIA-27B-Multimodal")
         snapshot = self._get_processor_history()
         if include_active_draft:
             draft_text = self.active_draft.get("content", "")
@@ -451,26 +449,16 @@ class AgentSession:
 
         async def _compute_and_emit():
             try:
-                segments, metrics = await asyncio.to_thread(
-                    processor.process_context, snapshot
-                )
+                segments, metrics = await asyncio.to_thread(processor.process_context, snapshot)
 
                 # Calculate fixed overhead (system prompt + MCP tool JSON schemas)
                 sys_prompt = load_aria_system_prompt()
-                #tools_blob = json.dumps(mcp_manager.openai_tools) if mcp_manager.openai_tools else ""
-                #overhead_tokens = await self._count_tokens_exact(
-                #    f"{sys_prompt}\n{tools_blob}", model_name
-                #)
                 
                 tools_blob = json.dumps(self.active_tools) if self.active_tools else ""
-                overhead_tokens = await self._count_tokens_exact(
-                    f"{sys_prompt}\n{tools_blob}", model_name
-                )
+                overhead_tokens = await self._count_tokens_exact(f"{sys_prompt}\n{tools_blob}", model_name)
 
                 # Exact tokenize segments concurrently
-                counts = await asyncio.gather(
-                    *(self._count_tokens_exact(s.content, model_name) for s in segments)
-                )
+                counts = await asyncio.gather(*(self._count_tokens_exact(s.content, model_name) for s in segments))
 
                 exact_raw_total = overhead_tokens
                 formatted_segments = []
@@ -546,16 +534,8 @@ class AgentSession:
             while i < len(self.history):
                 msg = self.history[i]
 
-                if (
-                    msg["role"] == "user"
-                    and repaired
-                    and repaired[-1]["role"] == "user"
-                    and isinstance(msg.get("content"), str)
-                    and isinstance(repaired[-1].get("content"), str)
-                ):
-                    repaired[-1]["content"] = (
-                        f"{repaired[-1]['content']}\n{msg['content']}".strip()
-                    )
+                if (msg["role"] == "user" and repaired and repaired[-1]["role"] == "user" and isinstance(msg.get("content"), str) and isinstance(repaired[-1].get("content"), str)):
+                    repaired[-1]["content"] = (f"{repaired[-1]['content']}\n{msg['content']}".strip())
                     i += 1
                     continue
 
@@ -565,10 +545,7 @@ class AgentSession:
                     expected_ids = {tc["id"] for tc in msg["tool_calls"]}
                     seen_ids = set()
                     j = i + 1
-                    while (
-                        j < len(self.history)
-                        and self.history[j]["role"] == "tool"
-                    ):
+                    while (j < len(self.history) and self.history[j]["role"] == "tool"):
                         seen_ids.add(self.history[j].get("tool_call_id"))
                         j += 1
 
@@ -578,9 +555,7 @@ class AgentSession:
                             {
                                 "role": "tool",
                                 "tool_call_id": mid,
-                                "content": json.dumps(
-                                    {"status": "interrupted_by_user"}
-                                ),
+                                "content": json.dumps({"status": "interrupted_by_user"}),
                             }
                         )
 
@@ -601,9 +576,7 @@ class AgentSession:
         }
 
         has_useful_text = len(raw_text) >= 40
-        has_useful_reasoning = (
-            raw_reasoning is not None and len(raw_reasoning) >= 80
-        )
+        has_useful_reasoning = (raw_reasoning is not None and len(raw_reasoning) >= 80)
 
         if not has_useful_text and not has_useful_reasoning:
             return
@@ -634,14 +607,9 @@ class AgentSession:
         """Calls POST /v1/chat/completions/control with reasoning_end on the live stream."""
         if not self.active_completion_id or not self.active_model_name:
             return False
-        ok = await Adapter.stop_reasoning(
-            self.active_model_name, self.active_completion_id
-        )
+        ok = await Adapter.stop_reasoning(self.active_model_name, self.active_completion_id)
         if ok:
-            await self.emit(
-                "status_update",
-                content="Reasoning ended early — transitioning to response...",
-            )
+            await self.emit("status_update", content="Reasoning ended early — transitioning to response...",)
         return ok
 
     async def barge_in(self):
@@ -716,9 +684,7 @@ class AgentSession:
             if self.ws.client_state != WebSocketState.CONNECTED:
                 return
             try:
-                await self.ws.send_text(
-                    json.dumps({"type": msg_type, **payload})
-                )
+                await self.ws.send_text(json.dumps({"type": msg_type, **payload}))
             except Exception:
                 pass
 
@@ -728,11 +694,7 @@ class AgentSession:
             role = m.get("role", "user")
             content = m.get("content")
             if isinstance(content, list):
-                text_parts = [
-                    p.get("text", "")
-                    for p in content
-                    if isinstance(p, dict) and p.get("type") == "text"
-                ]
+                text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
                 content = "\n".join(text_parts).strip() or "[Multimodal input]"
             elif content is None:
                 content = ""
@@ -1122,9 +1084,7 @@ class AgentSession:
                 if not tool_calls:
                     if full_reply or full_reasoning:
                         async with self.history_lock:
-                            self.history.append(
-                                {"role": "assistant", "content": full_reply}
-                            )
+                            self.history.append({"role": "assistant", "content": full_reply})
                         await self.record_turn(
                             role="assistant",
                             content=full_reply,
@@ -1134,10 +1094,7 @@ class AgentSession:
                     if is_detached():
                         # Notify HUD cleanly without injecting a fake user message loop
                         if full_reply:
-                            await self.emit(
-                                "status_update",
-                                content=f"[BG COMPLETE] {full_reply[:140]}",
-                            )
+                            await self.emit("status_update", content=f"[BG COMPLETE] {full_reply[:140]}",)
                     else:
                         self.schedule_metadata_emit(include_active_draft=False)
                     break
@@ -1465,9 +1422,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
                     continue
 
                 if ev_type == "background_result":
-                    bg_text = (
-                        event.get("prompt") or event.get("content") or ""
-                    ).strip()
+                    bg_text = (event.get("prompt") or event.get("content") or "").strip()
                     if not bg_text:
                         continue
                     async with session.history_lock:
@@ -1520,13 +1475,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
                         f_name = (item.get("file_name") or "").strip()
 
                         if img_url:
-                            image_blocks.append(
-                                {"type": "image_url", "image_url": {"url": img_url}}
-                            )
+                            image_blocks.append({"type": "image_url", "image_url": {"url": img_url}})
                             if f_name or f_path:
-                                file_notes.append(
-                                    f"[Image attached: {f_name} | path: {f_path}]"
-                                )
+                                file_notes.append(f"[Image attached: {f_name} | path: {f_path}]")
                             db_attachments.append(
                                 {
                                     "type": "image_url",
@@ -1536,9 +1487,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
                                 }
                             )
                         elif f_path:
-                            file_notes.append(
-                                f"[File attached: {f_name} | path: {f_path}]"
-                            )
+                            file_notes.append(f"[File attached: {f_name} | path: {f_path}]")
                             db_attachments.append(
                                 {
                                     "type": "file",
@@ -1549,10 +1498,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
 
                         for att in item.get("attachments") or []:
                             db_attachments.append(att)
-                            if (
-                                att.get("type") == "image_url"
-                                and att.get("image_url", {}).get("url")
-                            ):
+                            if (att.get("type") == "image_url" and att.get("image_url", {}).get("url")):
                                 image_blocks.append({"type": "image_url", "image_url": {"url": att["image_url"]["url"]},})
                             elif att.get("file_path"):
                                 file_notes.append(f"[File attached: {att.get('filename', '')} | path: {att['file_path']}]")
@@ -1605,15 +1551,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
             while True:
                 await asyncio.sleep(1800)
                 idle_seconds = time.monotonic() - session.last_activity_ts
-                if (
-                    session.state == SessionState.IDLE
-                    and 25 <= idle_seconds <= 180
-                    and session.history
-                ):
-                    await session.run_spontaneous_impulse(
-                        f"User has been quiet for {int(idle_seconds)}s.",
-                        default_model,
-                    )
+                if (session.state == SessionState.IDLE and 25 <= idle_seconds <= 180 and session.history):
+                    await session.run_spontaneous_impulse(f"User has been quiet for {int(idle_seconds)}s.", default_model,)
         except asyncio.CancelledError:
             pass
 
