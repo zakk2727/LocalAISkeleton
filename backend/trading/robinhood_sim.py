@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional
 from core.database import db
 from mcp_manager import MCPToolManager
 
+from trading.rh_data_gateway import RobinhoodDataGateway
+
 _active_trading_session: ContextVar[Optional[Any]] = ContextVar("_active_trading_session", default=None)
 _active_subagent_meta: ContextVar[Optional[Dict[str, str]]] = ContextVar("_active_subagent_meta", default=None)
 _active_process_meta: ContextVar[Optional[Dict[str, str]]] = ContextVar("_active_process_meta", default=None)
@@ -71,18 +73,42 @@ SIM_TRADING_TOOLS = [
         "type": "function",
         "function": {
             "name": "sim_get_stored_historicals",
-            "description": "Query bulk-imported OHLCV bars from Postgres public.rh_equity_historical_bars for fast agent backtesting and technical analysis.",
+            "description": "Retrieve stored historical OHLCV bars with pct_change and sma_20 from Postgres.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbol": {"type": "string", "description": "Equity ticker symbol (e.g., NVDA)."},
-                    "interval": {"type": "string", "enum": ["5minute", "hour", "day"], "description": "Bar interval (default 'day')."},
-                    "limit": {"type": "integer", "description": "Number of recent bars to return (default 100, max 500)."},
+                    "symbol": {"type": "string"},
+                    "interval": {"type": "string", "default": "day"},
+                    "limit": {"type": "integer", "default": 30},
                 },
                 "required": ["symbol"],
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "rh_query_slice",
+            "description": (
+                "Query paginated rows from cached Robinhood datasets (source='ephemeral' with cache_key), "
+                "stored SCD-2 fundamentals (source='fundamentals' with symbol & tool_name), "
+                "or field-level financial change diffs (source='changes' with optional symbol)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "enum": ["ephemeral", "fundamentals", "changes"]},
+                    "cache_key": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "tool_name": {"type": "string"},
+                    "offset": {"type": "integer", "default": 0},
+                    "limit": {"type": "integer", "default": 20},
+                },
+                "required": ["source"],
+            }
+        },
+    },
+    
 ]
 
 def _is_crypto_symbol(symbol: str) -> bool:
@@ -359,7 +385,8 @@ class RobinhoodSimService:
                     """,
                     seed_tickers,
                 )
-
+            await RobinhoodDataGateway.ensure_schema(db.pool)
+            
     @classmethod
     async def sync_rh_watchlists(cls, user_id: str = "zakk") -> Dict[str, Any]:
         """Pull all tickers across the user's Robinhood watchlists via get_watchlists + get_watchlist_items."""
@@ -433,7 +460,7 @@ class RobinhoodSimService:
                 "interval": interval_name,
                 "bounds": "regular",
             }
-            raw_str = await cls._mcp.execute_tool("get_equity_historicals", json.dumps(payload))
+            raw_str = await cls._mcp.execute_tool("get_equity_historicals", json.dumps(payload),bypass_gateway=True,)
             if not raw_str or not raw_str.strip():
                 raise ValueError(f"Empty response from get_equity_historicals for {syms_list}")
             text = raw_str.strip()
@@ -1246,11 +1273,16 @@ class RobinhoodSimService:
             fill_price = float(quote["price"])
 
         quote = await cls.fetch_live_rh_quote(sym)
-        fill_price = (
-            float(limit_price)
-            if (order_type == "LIMIT" and limit_price)
-            else float(quote["price"])
-        )
+        if not quote or float(quote.get("last_trade_price") or 0) <= 0:
+            return {"error": f"Unable to fetch a valid live quote for {sym}."}
+
+        if order_type == "MARKET":
+            fill_price = float(quote.get("ask_price") or quote.get("last_trade_price")) if side == "BUY" else float(quote.get("bid_price") or quote.get("last_trade_price"))
+        else:
+            if limit_price is None or float(limit_price) <= 0:
+                return {"error": "limit_price is required for LIMIT orders."}
+            fill_price = float(limit_price)
+       
         notional = round(fill_price * qty_f, 4)
         order_id = uuid.uuid4()
         realized_pnl = 0.0
@@ -1703,6 +1735,80 @@ class RobinhoodSimService:
         return None
     
     @classmethod
+    async def query_slice(cls, args: Dict[str, Any]) -> Dict[str, Any]:
+        from tools.memory_store import _get_pg_pool
+        pool = await _get_pg_pool()
+        if not pool:
+            return {"error": "Database unavailable"}
+
+        source = str(args.get("source") or "ephemeral").lower()
+        symbol = str(args.get("symbol") or "").upper()
+        offset = max(0, int(args.get("offset") or 0))
+        limit = min(50, max(1, int(args.get("limit") or 20)))
+
+        async with pool.acquire() as conn:
+            if source == "ephemeral":
+                cache_key = str(args.get("cache_key") or "")
+                row = await conn.fetchrow(
+                    "SELECT tool_name, symbol, row_count, records, updated_at FROM public.rh_ephemeral_datasets WHERE cache_key = $1",
+                    cache_key,
+                )
+                if not row:
+                    return {"error": f"No cached dataset found for cache_key='{cache_key}'"}
+                records = json.loads(row["records"]) if isinstance(row["records"], str) else row["records"]
+                return {
+                    "tool_name": row["tool_name"],
+                    "symbol": row["symbol"],
+                    "total_rows": row["row_count"],
+                    "offset": offset,
+                    "limit": limit,
+                    "slice": records[offset : offset + limit],
+                }
+
+            if source == "changes":
+                rows = await conn.fetch("""
+                    SELECT change_id, tool_name, symbol, period_key, changed_at, diff
+                    FROM public.rh_data_changes
+                    WHERE ($1 = '' OR symbol = $1)
+                    ORDER BY changed_at DESC
+                    OFFSET $2 LIMIT $3
+                """, symbol, offset, limit)
+                return {
+                    "changes": [
+                        {
+                            "change_id": r["change_id"],
+                            "tool_name": r["tool_name"],
+                            "symbol": r["symbol"],
+                            "period_key": r["period_key"],
+                            "changed_at": r["changed_at"].isoformat(),
+                            "diff": json.loads(r["diff"]) if isinstance(r["diff"], str) else r["diff"],
+                        }
+                        for r in rows
+                    ]
+                }
+
+            if source == "fundamentals":
+                tool_name = str(args.get("tool_name") or "get_financials")
+                row = await conn.fetchrow("""
+                    SELECT symbol, period_key, valid_from, last_verified_at, payload
+                    FROM public.rh_financial_records
+                    WHERE tool_name = $1 AND symbol = $2 AND is_current = true
+                    ORDER BY valid_from DESC LIMIT 1
+                """, tool_name, symbol)
+                if not row:
+                    return {"error": f"No stored fundamental record for {tool_name} ({symbol})"}
+                return {
+                    "tool_name": tool_name,
+                    "symbol": row["symbol"],
+                    "period_key": row["period_key"],
+                    "valid_from": row["valid_from"].isoformat(),
+                    "last_verified_at": row["last_verified_at"].isoformat(),
+                    "payload": json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"],
+                }
+
+            return {"error": f"Unknown source '{source}'. Use 'ephemeral', 'changes', or 'fundamentals'."}
+    
+    @classmethod
     def register_with_mcp(cls, mcp_manager: MCPToolManager) -> None:
         cls._mcp = mcp_manager
 
@@ -1764,11 +1870,12 @@ class RobinhoodSimService:
                 )
             if tool_name == "sim_get_stored_historicals":
                 return json.dumps(
-                    await cls.manage_watchlist(
-                        action=args.get("action", "add"),
+                    await cls.get_symbol_historicals(
                         symbol=args.get("symbol", ""),
                     )
                 )
+            if tool_name == "rh_query_slice":
+                return await cls.query_slice(source=args.get("source",""))
                 
             return json.dumps({"error": f"Unknown sim tool: {tool_name}"})
 

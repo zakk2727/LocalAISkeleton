@@ -41,20 +41,32 @@ SUBAGENT_PROFILES = {
         "You are a Log & Data Analyst Sub-Agent. Inspect bulky logs or datasets, share root-cause findings via "
         "publish_agent_message, and return only actionable bullet points."
     ),
-    "quant": {
-       "max_steps": 14,
-       "default_budget_tokens": 12000,
-       "system_prompt": (
-           "You are an ARIA autonomous quantitative trading sub-agent operating strictly in the "
-           "SIMULATED paper-trading sandbox ('sim_mcp_default'). "
-           "Use Robinhood read tools (get_equity_quotes, get_crypto_quotes, get_equity_historicals, "
-           "get_equity_fundamentals, get_equity_technical_indicators) for live market analysis, "
-           "and execute paper trades ONLY via sim_place_order with a clear, data-backed rationale. "
-           "Never attempt live brokerage order placement. Equities use RHS buying power; crypto pairs "
-           "(-USD) use RHC crypto buying power."
-       ),
-   },
 }
+
+SUBAGENT_PROFILES: Dict[str, str] = {
+    "researcher": SUBAGENT_PROFILES["researcher"],  # keep existing
+    "coder": SUBAGENT_PROFILES["coder"],            # keep existing
+    "analyst": SUBAGENT_PROFILES["analyst"],        # keep existing
+    "quant": (
+        "You are a Quantitative Trading & Market Research Specialist operating in ARIA's sandbox.\n"
+        "DATA GATEWAY RULES:\n"
+        "- Heavy Robinhood GET tools automatically persist raw data into Postgres and Qdrant and return compact receipts.\n"
+        "- Query historical OHLCV + SMA-20 via `pg_query` on `public.v_equity_bars_clean` or `sim_get_stored_historicals`.\n"
+        "- Query cached option chains, scans, fundamentals, or field-level changes via `rh_query_slice`.\n"
+        "- Query SEC filings via `kb_search(query=..., domain='sec_filings', sub_domain=SYMBOL)`.\n"
+        "- Use `discover_tools` only when you need additional Robinhood endpoints not already mounted.\n"
+        "- Always pass your `agent_id` and clear `rationale` when placing simulated trades via `sim_place_order`."
+    ),
+}
+
+QUANT_STARTER_TOOLS = [
+    "get_equity_quotes",
+    "get_equity_historicals",
+    "get_equity_technical_indicators",
+    "sim_get_account",
+    "sim_place_order",
+    "rh_query_slice",
+]
 
 SUBAGENT_ROLE_EFFORT: Dict[str, str] = {
     "researcher": "medium",
@@ -71,7 +83,7 @@ ORCHESTRATOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_role": {"type": "string", "enum": ["researcher", "coder", "analyst"]},
+                    "agent_role": {"type": "string", "enum": ["researcher", "coder", "analyst", "quant"], "description": "Specialized role profile for the sub-agent.",},
                     "objective": {"type": "string", "description": "Clear, self-contained task instructions."},
                     "allowed_tools": {"type": "array", "items": {"type": "string"}},
                     "reasoning_effort": {
@@ -771,9 +783,7 @@ class SubAgentOrchestrator:
                 elapsed_ms=elapsed_ms(),
             )
 
-            system_prompt = SUBAGENT_PROFILES.get(
-                agent_role, SUBAGENT_PROFILES["researcher"]
-            )
+            system_prompt = SUBAGENT_PROFILES.get(agent_role, SUBAGENT_PROFILES["researcher"])
             prior_bus = await self.read_stream_history(limit=10)
             bus_context = ""
             if prior_bus:
@@ -787,9 +797,22 @@ class SubAgentOrchestrator:
                 {"role": "user", "content": f"Objective:\n{objective}{bus_context}"},
             ]
             worker_tools = self._filter_worker_tools(agent_role, allowed_tools)
-            slot_ctx_limit = await Adapter.get_slot_ctx_size(
-                model_name, headroom_ratio=0.80
-            )
+            
+            # Auto-mount the 6 lightweight starter tools for quant workers
+            if agent_role == "quant":
+                existing_names = {
+                    t["function"]["name"]
+                    for t in worker_tools
+                    if isinstance(t, dict) and "function" in t
+                }
+                for starter_name in QUANT_STARTER_TOOLS:
+                    if starter_name not in existing_names:
+                        schema = self.mcp.get_tool_schema(starter_name)
+                        if schema:
+                            worker_tools.append(schema)
+                            existing_names.add(starter_name)
+            
+            slot_ctx_limit = await Adapter.get_slot_ctx_size(model_name, headroom_ratio=0.80)
 
             final_text = ""
             for step in range(1, max_steps + 1):
@@ -1039,7 +1062,6 @@ class SubAgentOrchestrator:
                 )
         finally:
             _active_worker_ctx.reset(ctx_token)
-            RobinhoodSimService.reset_subagent(sub_token)
             RobinhoodSimService.reset_process(proc_token)
             RobinhoodSimService.reset_subagent(sub_token)
             RobinhoodSimService.reset_session(session_token)

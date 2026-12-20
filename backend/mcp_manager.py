@@ -240,30 +240,42 @@ class MCPToolManager:
     def is_known_tool(self, name: str) -> bool:
         return name in self.local_handlers or name in self.tool_to_server
 
-    async def execute_tool(self, name: str, raw_arguments: str) -> str:
-        """Execute either an in-process virtual tool or an external MCP server tool."""
-        if name in BLOCKED_LIVE_TRADING_TOOLS:
-            return json.dumps({
-                "status": "BLOCKED_SIMULATION_MODE",
-                "error": f"Live execution tool '{name}' is disabled. Use 'sim_place_order' to execute in the Postgres paper-trading sandbox."
-            })
+    async def execute_tool(self, name: str, args: Dict[str, Any], bypass_gateway: bool = False) -> str:
+        # 1. Check virtual in-process tools first
+        if name in self.virtual_handlers:
+            handler = self.virtual_handlers[name]
+            try:
+                res = await handler(args)
+                return res if isinstance(res, str) else json.dumps(res, indent=2, default=str)
+            except Exception as e:
+                return f"Virtual tool '{name}' failed: {str(e)}"
 
-        
-        if name in self.local_handlers:
-            return await self.local_handlers[name](raw_arguments)
-
+        # 2. External MCP server tool routing
         server_name = self.tool_to_server.get(name)
         if not server_name:
-            return json.dumps({"error": f"Unknown MCP tool '{name}'"})
+            return f"Error: Unknown tool '{name}'."
+
+        session = self.sessions.get(server_name)
+        if not session:
+            return f"Error: MCP server '{server_name}' is not currently connected."
 
         try:
-            args = json.loads(raw_arguments) if raw_arguments else {}
-        except json.JSONDecodeError as e:
-            return json.dumps({"error": f"Invalid JSON arguments: {e}"})
+            result = await session.call_tool(name, arguments=args)
+            output_parts = []
+            for block in result.content:
+                if getattr(block, "type", None) == "text":
+                    output_parts.append(block.text)
+                elif hasattr(block, "text"):
+                    output_parts.append(block.text)
+                else:
+                    output_parts.append(str(block))
+            raw_text = "\n".join(output_parts) if output_parts else "Tool executed successfully (no output)."
 
-        session = self.sessions[server_name]
-        result = await session.call_tool(name, arguments=args)
+            if server_name == "robinhood-trading" and not bypass_gateway:
+                from trading.rh_data_gateway import RobinhoodDataGateway
+                return await RobinhoodDataGateway.intercept(name, args, raw_text)
 
-        outputs = [block.text for block in result.content if getattr(block, "type", None) == "text"]
+            return raw_text
+        except Exception as e:
+            return f"MCP tool '{name}' execution error: {str(e)}"
 
-        return "\n".join(outputs) if outputs else json.dumps({"status": "ok"})

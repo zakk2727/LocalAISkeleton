@@ -35,6 +35,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from tools.knowledge_memory import index_agent_turn
 from trading.robinhood_sim import RobinhoodSimService
+from trading.rh_data_gateway import RobinhoodDataGateway
 
 # Caps concurrent bge-m3 embedding requests to avoid saturating CPU threads on port 8082
 _QDRANT_INDEX_SEM = asyncio.Semaphore(2)
@@ -71,21 +72,31 @@ def _get_tts_client() -> httpx.AsyncClient:
 compactor = ContextCompactor(default_max_ctx=131072)
 mcp_manager = MCPToolManager()
 
-@asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.connect()
     await SubAgentOrchestrator.ensure_schema()
-    await RobinhoodSimService.ensure_schema()    
+    await RobinhoodSimService.ensure_schema()
+    await RobinhoodDataGateway.cleanup_stale_data(db.pool)
+    rh_cleanup_task = asyncio.create_task(RobinhoodDataGateway.run_periodic_cleanup(interval_seconds=21600))
+
     await mcp_manager.startup()
     SubAgentOrchestrator.register_with_mcp(mcp_manager)
     RobinhoodSimService.register_with_mcp(mcp_manager)
     #await RobinhoodSimService.sync_live_accounts_metadata()
-    asyncio.create_task(RobinhoodSimService.startup_historical_sync())
-    yield
-    if _TTS_HTTP_CLIENT and not _TTS_HTTP_CLIENT.is_closed:
-        await _TTS_HTTP_CLIENT.aclose()
-    await mcp_manager.shutdown()
-    await db.disconnect()
+    #asyncio.create_task(RobinhoodSimService.startup_historical_sync())
+
+    try:
+        yield
+    finally:
+        rh_cleanup_task.cancel()
+        try:
+            await rh_cleanup_task
+        except asyncio.CancelledError:
+            pass
+        if _TTS_HTTP_CLIENT and not _TTS_HTTP_CLIENT.is_closed:
+            await _TTS_HTTP_CLIENT.aclose()
+        await mcp_manager.shutdown()
+        await db.disconnect()
 
 app = FastAPI(lifespan=lifespan)
 
