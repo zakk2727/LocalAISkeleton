@@ -1,7 +1,21 @@
 import os
 import json
 import asyncpg
-from typing import Optional
+from typing import Optional, Any
+
+from dotenv import load_dotenv
+
+# Anchor to the canonical .env regardless of CWD (utils/ -> /ai-platform/).
+_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_ENV_PATH)
+
+PG_HOST = os.getenv("PG_HOST")
+PG_PORT = int(os.environ.get("PG_PORT", "5432"))
+PG_DB = os.getenv("PG_DB")
+PG_USER = os.getenv("PG_USER")
+PG_PASS = os.getenv("PG_PASS")
+PG_CONNECT_TIMEOUT = int(os.environ.get("PG_CONNECT_TIMEOUT", "5"))
+PG_STATEMENT_TIMEOUT_MS = int(os.environ.get("PG_STATEMENT_TIMEOUT_MS", "30000"))
 
 class Database:
     pool: Optional[asyncpg.Pool] = None
@@ -11,7 +25,7 @@ class Database:
         if cls.pool is None:
             dsn = os.getenv(
                 "DATABASE_URL",
-                "postgresql://platform_dev:secure_dev_password@postgres-sql-db:5432/ai_platform"
+                f"postgresql://{PG_USER}:{PG_PASS}@{PG_HOST}:{PG_PORT}/{PG_DB}"
             )
             cls.pool = await asyncpg.create_pool(
                 dsn=dsn,

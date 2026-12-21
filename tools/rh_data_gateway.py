@@ -4,11 +4,48 @@ import json
 import time
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 WORKSPACE_TMP = "/ai-platform/workspace/tmp"
+_FALLBACK_POOL = None
 
+for p in ("/ai-platform", "/ai-platform/tools", "/ai-platform/tools/utils", "/ai-platform/backend"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+async def _get_pool():
+    """Return the active backend db.pool, or create a lazy asyncpg pool from pg_conn env vars."""
+    try:
+        from backend.core.database import db
+        if getattr(db, "pool", None) is not None:
+            return db.pool
+    except ImportError:
+        pass
+
+    global _FALLBACK_POOL
+    if _FALLBACK_POOL is None:
+        import asyncpg
+        try:
+            from utils.pg_conn import PG_HOST, PG_PORT, PG_DB, PG_USER, PG_PASS, PG_CONNECT_TIMEOUT
+            _FALLBACK_POOL = await asyncpg.create_pool(
+                host=PG_HOST,
+                port=PG_PORT,
+                database=PG_DB,
+                user=PG_USER,
+                password=PG_PASS,
+                timeout=PG_CONNECT_TIMEOUT,
+                min_size=1,
+                max_size=4,
+            )
+        except ImportError:
+            dsn = os.getenv(
+                "DATABASE_URL",
+                f"postgresql://{PG_USER}:{PG_PASS}@{PG_HOST}:{PG_PORT}/{PG_DB}",
+            )
+            _FALLBACK_POOL = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=4)
+    return _FALLBACK_POOL
 
 def _canonical_hash(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, default=str)
@@ -191,8 +228,7 @@ class RobinhoodDataGateway:
 
     @classmethod
     async def intercept(cls, tool_name: str, args: Dict[str, Any], raw_output: str) -> str:
-        from tools.memory_store import _get_pg_pool
-        pool = await _get_pg_pool()
+        pool = await _get_pool()
         if not pool:
             return raw_output
 
@@ -224,7 +260,16 @@ class RobinhoodDataGateway:
         interval = str(args.get("interval") or "day")
 
         if tool_name == "get_equity_historicals":
-            bars = parsed if isinstance(parsed, list) else (parsed.get("historicals") or parsed.get("results") or [])
+            if isinstance(parsed, list):
+                bars = parsed
+            elif parsed.get("data", {}).get("results"):
+                bars = parsed["data"]["results"][0].get("historicals") or []
+            elif parsed.get("results") and isinstance(parsed["results"][0], dict) and "historicals" in parsed["results"][0]:
+                bars = parsed["results"][0]["historicals"]
+            else:
+                bars = parsed.get("historicals") or parsed.get("results") or []
+            
+            #bars = parsed if isinstance(parsed, list) else (parsed.get("historicals") or parsed.get("results") or [])
             upserted = 0
             async with pool.acquire() as conn:
                 for b in bars:
@@ -233,26 +278,29 @@ class RobinhoodDataGateway:
                         continue
                     await conn.execute("""
                         INSERT INTO public.rh_equity_historical_bars
-                            (symbol, interval, begins_at, open_price, high_price, low_price, close_price, volume, session, interpolated)
+                            (symbol, interval, bounds, begins_at, open_price, high_price, low_price, close_price, volume, interpolated)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                         ON CONFLICT (symbol, interval, begins_at) DO UPDATE SET
+                            open_price = COALESCE(EXCLUDED.open_price, public.rh_equity_historical_bars.open_price),
                             high_price = GREATEST(public.rh_equity_historical_bars.high_price, EXCLUDED.high_price),
                             low_price = LEAST(public.rh_equity_historical_bars.low_price, EXCLUDED.low_price),
                             close_price = EXCLUDED.close_price,
-                            volume = GREATEST(public.rh_equity_historical_bars.volume, EXCLUDED.volume),
+                            volume = COALESCE(EXCLUDED.volume, public.rh_equity_historical_bars.volume),
+                            interpolated = EXCLUDED.interpolated,
                             ingested_at = now()
                     """,
                         symbol,
                         interval,
+                        str(args.get("bounds") or "regular"),
                         ts,
                         float(b.get("open_price") or b.get("open") or 0),
                         float(b.get("high_price") or b.get("high") or 0),
                         float(b.get("low_price") or b.get("low") or 0),
                         float(b.get("close_price") or b.get("close") or 0),
                         int(float(b.get("volume") or 0)),
-                        str(b.get("session") or "reg"),
                         bool(b.get("interpolated", False)),
                     )
+
                     upserted += 1
 
             closes = [
@@ -443,12 +491,11 @@ class RobinhoodDataGateway:
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(f"# {symbol} SEC Filing ({form_type}) - {filing_id} [{section}]\n\n{raw_output}")
 
-            from tools.knowledge_memory import km_kb_ingest_path
-            await km_kb_ingest_path(
-                path=file_path,
+            from knowledge_memory import kb_ingest_path
+            await kb_ingest_path(
+                target_path=file_path,
                 domain="sec_filings",
                 sub_domain=symbol,
-                title=f"{symbol} {form_type} {filing_id} ({section})",
             )
             qdrant_status = "INGESTED"
             async with pool.acquire() as conn:
@@ -523,8 +570,7 @@ class RobinhoodDataGateway:
         preserving SCD-2 fundamentals, field-level change logs, and historical bars.
         """
         if pool is None:
-            from tools.memory_store import _get_pg_pool
-            pool = await _get_pg_pool()
+            pool = await _get_pool()
 
         deleted_ephemeral = 0
         if pool:

@@ -8,108 +8,13 @@ from typing import Any, Dict, List, Optional
 
 from core.database import db
 from mcp_manager import MCPToolManager
-
-from trading.rh_data_gateway import RobinhoodDataGateway
+from tools.rh_data_gateway import RobinhoodDataGateway
 
 _active_trading_session: ContextVar[Optional[Any]] = ContextVar("_active_trading_session", default=None)
 _active_subagent_meta: ContextVar[Optional[Dict[str, str]]] = ContextVar("_active_subagent_meta", default=None)
 _active_process_meta: ContextVar[Optional[Dict[str, str]]] = ContextVar("_active_process_meta", default=None)
 
 CRYPTO_TICKERS = {"BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "AVAX", "LTC", "LINK", "SHIB", "ETC", "ZEC"}
-
-SIM_TRADING_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "sim_get_account",
-            "description": "Retrieve the simulated Robinhood MCP paper-trading account summary: separate equity (RHS) and crypto (RHC) buying power, total equity, unrealized P&L, and open positions.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "account_id": {
-                        "type": "string",
-                        "description": "Simulated account ID (default 'sim_mcp_default').",
-                    }
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "sim_place_order",
-            "description": "Execute a simulated paper-trading BUY or SELL order priced using live Robinhood MCP quotes (automatically routing equities to RHS cash and crypto to RHC cash), persist to Postgres, and broadcast to Sector 04 HUD.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "symbol": {"type": "string", "description": "Ticker symbol (e.g., NVDA, AAPL, TSLA, SPY, BTC-USD)."},
-                    "side": {"type": "string", "enum": ["BUY", "SELL"], "description": "Order direction."},
-                    "qty": {"type": "number", "description": "Quantity of shares or coins to buy/sell."},
-                    "order_type": {"type": "string", "enum": ["MARKET", "LIMIT"], "description": "Order type (default MARKET)."},
-                    "limit_price": {"type": "number", "description": "Optional limit price for LIMIT orders."},
-                    "rationale": {"type": "string", "description": "Concise thesis/strategy reasoning for this trade (stored in Postgres for post-trade analysis)."},
-                    "account_id": {"type": "string", "description": "Simulated account ID (default 'sim_mcp_default')."},
-                },
-                "required": ["symbol", "side", "qty"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "sim_get_order_history",
-            "description": "Query past simulated paper-trading orders, fills, realized P&L, sub-agent attributions, and rationales from Postgres.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "symbol": {"type": "string", "description": "Optional ticker filter."},
-                    "sub_account": {"type": "string", "enum": ["equity", "crypto"], "description": "Optional sub-account filter."},
-                    "limit": {"type": "integer", "description": "Max orders to return (default 25)."},
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "sim_get_stored_historicals",
-            "description": "Retrieve stored historical OHLCV bars with pct_change and sma_20 from Postgres.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "symbol": {"type": "string"},
-                    "interval": {"type": "string", "default": "day"},
-                    "limit": {"type": "integer", "default": 30},
-                },
-                "required": ["symbol"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "rh_query_slice",
-            "description": (
-                "Query paginated rows from cached Robinhood datasets (source='ephemeral' with cache_key), "
-                "stored SCD-2 fundamentals (source='fundamentals' with symbol & tool_name), "
-                "or field-level financial change diffs (source='changes' with optional symbol)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "enum": ["ephemeral", "fundamentals", "changes"]},
-                    "cache_key": {"type": "string"},
-                    "symbol": {"type": "string"},
-                    "tool_name": {"type": "string"},
-                    "offset": {"type": "integer", "default": 0},
-                    "limit": {"type": "integer", "default": 20},
-                },
-                "required": ["source"],
-            }
-        },
-    },
-    
-]
 
 def _is_crypto_symbol(symbol: str) -> bool:
     sym = symbol.strip().upper()
@@ -1234,7 +1139,7 @@ class RobinhoodSimService:
         
         if include_watchlist_quotes:
             res["quotes"] = {s: {"symbol": s, "sub_account": quotes[s]["sub_account"], "price": quotes[s]["price"]} for s in watch_syms if s in quotes}
-            return res
+        return res
 
     @classmethod
     async def place_order(
@@ -1262,6 +1167,8 @@ class RobinhoodSimService:
         sub_acct = "crypto" if _is_crypto_symbol(sym) else "equity"
         cash_col = "crypto_cash_balance" if sub_acct == "crypto" else "equity_cash_balance"
         
+        quote = await cls.fetch_live_rh_quote(sym)
+        
         # Use realistic bid/ask spread fills for MARKET orders when available
         if order_type == "LIMIT" and limit_price:
             fill_price = float(limit_price)
@@ -1272,16 +1179,9 @@ class RobinhoodSimService:
         else:
             fill_price = float(quote["price"])
 
-        quote = await cls.fetch_live_rh_quote(sym)
+        
         if not quote or float(quote.get("last_trade_price") or 0) <= 0:
             return {"error": f"Unable to fetch a valid live quote for {sym}."}
-
-        if order_type == "MARKET":
-            fill_price = float(quote.get("ask_price") or quote.get("last_trade_price")) if side == "BUY" else float(quote.get("bid_price") or quote.get("last_trade_price"))
-        else:
-            if limit_price is None or float(limit_price) <= 0:
-                return {"error": "limit_price is required for LIMIT orders."}
-            fill_price = float(limit_price)
        
         notional = round(fill_price * qty_f, 4)
         order_id = uuid.uuid4()
@@ -1735,155 +1635,5 @@ class RobinhoodSimService:
         return None
     
     @classmethod
-    async def query_slice(cls, args: Dict[str, Any]) -> Dict[str, Any]:
-        from tools.memory_store import _get_pg_pool
-        pool = await _get_pg_pool()
-        if not pool:
-            return {"error": "Database unavailable"}
-
-        source = str(args.get("source") or "ephemeral").lower()
-        symbol = str(args.get("symbol") or "").upper()
-        offset = max(0, int(args.get("offset") or 0))
-        limit = min(50, max(1, int(args.get("limit") or 20)))
-
-        async with pool.acquire() as conn:
-            if source == "ephemeral":
-                cache_key = str(args.get("cache_key") or "")
-                row = await conn.fetchrow(
-                    "SELECT tool_name, symbol, row_count, records, updated_at FROM public.rh_ephemeral_datasets WHERE cache_key = $1",
-                    cache_key,
-                )
-                if not row:
-                    return {"error": f"No cached dataset found for cache_key='{cache_key}'"}
-                records = json.loads(row["records"]) if isinstance(row["records"], str) else row["records"]
-                return {
-                    "tool_name": row["tool_name"],
-                    "symbol": row["symbol"],
-                    "total_rows": row["row_count"],
-                    "offset": offset,
-                    "limit": limit,
-                    "slice": records[offset : offset + limit],
-                }
-
-            if source == "changes":
-                rows = await conn.fetch("""
-                    SELECT change_id, tool_name, symbol, period_key, changed_at, diff
-                    FROM public.rh_data_changes
-                    WHERE ($1 = '' OR symbol = $1)
-                    ORDER BY changed_at DESC
-                    OFFSET $2 LIMIT $3
-                """, symbol, offset, limit)
-                return {
-                    "changes": [
-                        {
-                            "change_id": r["change_id"],
-                            "tool_name": r["tool_name"],
-                            "symbol": r["symbol"],
-                            "period_key": r["period_key"],
-                            "changed_at": r["changed_at"].isoformat(),
-                            "diff": json.loads(r["diff"]) if isinstance(r["diff"], str) else r["diff"],
-                        }
-                        for r in rows
-                    ]
-                }
-
-            if source == "fundamentals":
-                tool_name = str(args.get("tool_name") or "get_financials")
-                row = await conn.fetchrow("""
-                    SELECT symbol, period_key, valid_from, last_verified_at, payload
-                    FROM public.rh_financial_records
-                    WHERE tool_name = $1 AND symbol = $2 AND is_current = true
-                    ORDER BY valid_from DESC LIMIT 1
-                """, tool_name, symbol)
-                if not row:
-                    return {"error": f"No stored fundamental record for {tool_name} ({symbol})"}
-                return {
-                    "tool_name": tool_name,
-                    "symbol": row["symbol"],
-                    "period_key": row["period_key"],
-                    "valid_from": row["valid_from"].isoformat(),
-                    "last_verified_at": row["last_verified_at"].isoformat(),
-                    "payload": json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"],
-                }
-
-            return {"error": f"Unknown source '{source}'. Use 'ephemeral', 'changes', or 'fundamentals'."}
-    
-    @classmethod
     def register_with_mcp(cls, mcp_manager: MCPToolManager) -> None:
-        cls._mcp = mcp_manager
-
-        watchlist_tool_schema = {
-            "type": "function",
-            "function": {
-                "name": "sim_manage_watchlist",
-                "description": "Add or remove a ticker symbol on the user's Postgres trading watchlist displayed in Sector 04 HUD.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "enum": ["add", "remove"]},
-                        "symbol": {"type": "string", "description": "Ticker symbol (e.g., NVDA, AMD, ETH-USD)."},
-                    },
-                    "required": ["action", "symbol"],
-                },
-            },
-        }
-
-        async def _dispatch(tool_name: str, raw_args: str) -> str:
-            args = json.loads(raw_args or "{}")
-            session = _active_trading_session.get()
-            sid = getattr(session, "session_id", None)
-            acct_id = args.get("account_id") or "sim_mcp_default"
-
-            if tool_name == "sim_get_account":
-                return json.dumps(await cls.get_account_state(account_id=acct_id, include_watchlist_quotes=True))
-            if tool_name == "sim_place_order":
-                return json.dumps(
-                    await cls.place_order(
-                        symbol=args.get("symbol", ""),
-                        side=args.get("side", "BUY"),
-                        qty=float(args.get("qty", 1)),
-                        order_type=args.get("order_type", "MARKET"),
-                        limit_price=args.get("limit_price"),
-                        rationale=args.get("rationale", ""),
-                        source="ARIA-MCP",
-                        session_id=sid,
-                        account_id=acct_id,
-                    )
-                )
-            if tool_name == "sim_get_order_history":
-                return json.dumps(
-                    {
-                        "orders": await cls.get_order_history(
-                            symbol=args.get("symbol"),
-                            sub_account=args.get("sub_account"),
-                            limit=int(args.get("limit", 25)),
-                            account_id=acct_id,
-                        )
-                    }
-                )
-            if tool_name == "sim_manage_watchlist":
-                return json.dumps(
-                    await cls.manage_watchlist(
-                        action=args.get("action", "add"),
-                        symbol=args.get("symbol", ""),
-                    )
-                )
-            if tool_name == "sim_get_stored_historicals":
-                return json.dumps(
-                    await cls.get_symbol_historicals(
-                        symbol=args.get("symbol", ""),
-                    )
-                )
-            if tool_name == "rh_query_slice":
-                return await cls.query_slice(source=args.get("source",""))
-                
-            return json.dumps({"error": f"Unknown sim tool: {tool_name}"})
-
-        for schema in [*SIM_TRADING_TOOLS, watchlist_tool_schema]:
-            t_name = schema["function"]["name"]
-            mcp_manager.register_virtual_tool(
-                schema,
-                lambda raw_args, name=t_name: _dispatch(name, raw_args),
-                eager=False,
-            )
-    
+        cls._mcp = mcp_manager    

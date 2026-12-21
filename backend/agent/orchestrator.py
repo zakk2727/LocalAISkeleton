@@ -13,22 +13,16 @@ from dotenv import load_dotenv
 from mcp_manager import MCPToolManager
 from trading.robinhood_sim import RobinhoodSimService
 
-_active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar(
-    "_active_orchestrator", default=None
-)
-_active_worker_ctx: ContextVar[Optional[Dict[str, str]]] = ContextVar(
-    "_active_worker_ctx", default=None
-)
+_active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar("_active_orchestrator", default=None)
+_active_worker_ctx: ContextVar[Optional[Dict[str, str]]] = ContextVar("_active_worker_ctx", default=None)
 
-_ENV_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"
-)
+_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 load_dotenv(_ENV_PATH)
 
 _REDIS_PASS = os.getenv("REDIS_PASSWORD")
 REDIS_URL = f"redis://:{_REDIS_PASS}@redis-cache:6379/0"
 
-SUBAGENT_PROFILES = {
+SUBAGENT_PROFILES: Dict[str, str] = {
     "researcher": (
         "You are a focused Research Sub-Agent. Use SearXNG, Qdrant, notes, wikipedia, and read_agent_bus to gather verified facts. "
         "Broadcast key discoveries via publish_agent_message and return a concise summary."
@@ -41,21 +35,15 @@ SUBAGENT_PROFILES = {
         "You are a Log & Data Analyst Sub-Agent. Inspect bulky logs or datasets, share root-cause findings via "
         "publish_agent_message, and return only actionable bullet points."
     ),
-}
-
-SUBAGENT_PROFILES: Dict[str, str] = {
-    "researcher": SUBAGENT_PROFILES["researcher"],  # keep existing
-    "coder": SUBAGENT_PROFILES["coder"],            # keep existing
-    "analyst": SUBAGENT_PROFILES["analyst"],        # keep existing
     "quant": (
-        "You are a Quantitative Trading & Market Research Specialist operating in ARIA's sandbox.\n"
-        "DATA GATEWAY RULES:\n"
-        "- Heavy Robinhood GET tools automatically persist raw data into Postgres and Qdrant and return compact receipts.\n"
-        "- Query historical OHLCV + SMA-20 via `pg_query` on `public.v_equity_bars_clean` or `sim_get_stored_historicals`.\n"
-        "- Query cached option chains, scans, fundamentals, or field-level changes via `rh_query_slice`.\n"
-        "- Query SEC filings via `kb_search(query=..., domain='sec_filings', sub_domain=SYMBOL)`.\n"
-        "- Use `discover_tools` only when you need additional Robinhood endpoints not already mounted.\n"
-        "- Always pass your `agent_id` and clear `rationale` when placing simulated trades via `sim_place_order`."
+            "You are a Quantitative Trading & Market Research Specialist operating in ARIA's sandbox.\n"
+            "DATA GATEWAY RULES:\n"
+            "- Heavy Robinhood GET tools automatically persist raw data into Postgres and Qdrant and return compact receipts.\n"
+            "- Query historical OHLCV + SMA-20 via `pg_query` on `public.v_equity_bars_clean` or `sim_get_stored_historicals`.\n"
+            "- Query cached option chains, scans, fundamentals, or field-level changes via `rh_query_slice`.\n"
+            "- Query SEC filings via `kb_search(query=..., domain='sec_filings', sub_domain=SYMBOL)`.\n"
+            "- Use `discover_tools` only when you need additional Robinhood endpoints not already mounted.\n"
+            "- Always pass your `agent_id` and clear `rationale` when placing simulated trades via `sim_place_order`."
     ),
 }
 
@@ -70,7 +58,7 @@ QUANT_STARTER_TOOLS = [
 
 SUBAGENT_ROLE_EFFORT: Dict[str, str] = {
     "researcher": "medium",
-    "analyst": "high",
+    "analyst": "medium",
     "coder": "xhigh",
 }
 
@@ -340,29 +328,21 @@ class SubAgentOrchestrator:
         async def _dispatch(tool_name: str, raw_args: str) -> str:
             orch = _active_orchestrator.get()
             if orch is None:
-                return json.dumps(
-                    {"error": "No active SubAgentOrchestrator bound to this session."}
-                )
+                return json.dumps({"error": "No active SubAgentOrchestrator bound to this session."})
 
             args = json.loads(raw_args or "{}")
 
             if tool_name == "spawn_subagent":
                 await orch.start_bus_listener()
-                await orch.session.emit(
-                    "status_update",
-                    content=f"Spawning {args.get('agent_role', 'worker')} sub-agent...",
-                )
+                await orch.session.emit("status_update", content=f"Spawning {args.get('agent_role', 'worker')} sub-agent...",)
                 task_id = await orch.spawn(
                     agent_role=args.get("agent_role", "researcher"),
                     objective=args.get("objective", ""),
-                    model_name=orch.session.active_draft.get("model")
-                    or "ARIA-27B-Multimodal",
+                    model_name=orch.session.active_draft.get("model") or "ARIA-27B-Multimodal",
                     allowed_tools=args.get("allowed_tools"),
                     reasoning_effort=args.get("reasoning_effort"),
                 )
-                return json.dumps(
-                    {"task_id": task_id, "status": "running", "bus": orch.bus_channel}
-                )
+                return json.dumps({"task_id": task_id, "status": "running", "bus": orch.bus_channel})
 
             if tool_name == "check_subagent_status":
                 raw_tid = args.get("task_id")
@@ -374,9 +354,7 @@ class SubAgentOrchestrator:
                             "workers": workers,
                         }
                     )
-                workers = await cls.get_session_workers(
-                    orch.session.session_id, task_id=raw_tid
-                )
+                workers = await cls.get_session_workers(orch.session.session_id, task_id=raw_tid)
                 return json.dumps({"workers": workers})
 
             if tool_name == "cancel_subagent":
@@ -390,10 +368,7 @@ class SubAgentOrchestrator:
 
         for schema in ORCHESTRATOR_TOOLS:
             t_name = schema["function"]["name"]
-            mcp_manager.register_virtual_tool(
-                schema,
-                lambda raw_args, name=t_name: _dispatch(name, raw_args),
-            )
+            mcp_manager.register_virtual_tool(schema, lambda raw_args, name=t_name: _dispatch(name, raw_args), eager=False,)
 
     async def _execute_worker_bus_tool(self, tool_name: str, raw_args: str) -> str:
         w_ctx = _active_worker_ctx.get() or {"role": "worker", "task_id": "unknown"}
@@ -807,7 +782,7 @@ class SubAgentOrchestrator:
                 }
                 for starter_name in QUANT_STARTER_TOOLS:
                     if starter_name not in existing_names:
-                        schema = self.mcp.get_tool_schema(starter_name)
+                        schema = self.mcp.get_schemas_by_names([starter_name])
                         if schema:
                             worker_tools.append(schema)
                             existing_names.add(starter_name)

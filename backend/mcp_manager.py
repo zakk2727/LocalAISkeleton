@@ -160,9 +160,7 @@ class MCPToolManager:
                     
                     # Eager-load core ARIA-tools at startup; defer large servers like robinhood-trading
                     if server_name == "ARIA-tools":
-                        self.openai_tools = [
-                            t for t in self.openai_tools if t.get("function", {}).get("name") != tool.name
-                        ]
+                        self.openai_tools = [t for t in self.openai_tools if t.get("function", {}).get("name") != tool.name]
                         self.openai_tools.append(compact_schema)
                         
                 print(f"Connected MCP server '{server_name}' ({len(tools_response.tools)} tools).")
@@ -177,12 +175,7 @@ class MCPToolManager:
     async def shutdown(self):
         await self.exit_stack.aclose()
 
-    def register_virtual_tool(
-        self,
-        schema: dict,
-        handler: Callable[[str], Awaitable[str]],
-        eager: bool = True,
-    ) -> None:
+    def register_virtual_tool(self, schema: dict, handler: Callable[[str], Awaitable[str]], eager: bool = True,) -> None:
         """Register or update an in-process tool inside the unified MCP registry."""
         name = schema["function"]["name"]
         self.local_handlers[name] = handler
@@ -240,6 +233,49 @@ class MCPToolManager:
     def is_known_tool(self, name: str) -> bool:
         return name in self.local_handlers or name in self.tool_to_server
 
+    async def execute_tool(
+        self,
+        name: str,
+        raw_arguments: str = "{}",
+        bypass_gateway: bool = False,
+    ) -> str:
+        if name in BLOCKED_LIVE_TRADING_TOOLS:
+            return json.dumps({
+                "status": "BLOCKED_SIMULATION_MODE",
+                "error": f"Live execution tool '{name}' is disabled. Use 'sim_place_order' instead.",
+            })
+
+        if name in self.local_handlers:
+            raw_str = raw_arguments if isinstance(raw_arguments, str) else json.dumps(raw_arguments or {})
+            return await self.local_handlers[name](raw_str)
+
+        server_name = self.tool_to_server.get(name)
+        if not server_name:
+            return json.dumps({"error": f"Unknown MCP tool '{name}'"})
+
+        try:
+            args = raw_arguments if isinstance(raw_arguments, dict) else json.loads(raw_arguments or "{}")
+        except json.JSONDecodeError as e:
+            return json.dumps({"error": f"Invalid JSON arguments: {e}"})
+
+        session = self.sessions[server_name]
+        result = await session.call_tool(name, arguments=args)
+
+        outputs = [
+            block.text
+            for block in result.content
+            if getattr(block, "type", None) == "text"
+        ]
+        raw_text = "\n".join(output_parts) if (output_parts := outputs) else json.dumps({"status": "ok"})
+
+        if server_name == "robinhood-trading" and not bypass_gateway:
+            from tools.rh_data_gateway import RobinhoodDataGateway
+            return await RobinhoodDataGateway.intercept(name, args, raw_text)
+
+        return raw_text
+
+"""    
+    
     async def execute_tool(self, name: str, args: Dict[str, Any], bypass_gateway: bool = False) -> str:
         # 1. Check virtual in-process tools first
         if name in self.virtual_handlers:
@@ -279,3 +315,5 @@ class MCPToolManager:
         except Exception as e:
             return f"MCP tool '{name}' execution error: {str(e)}"
 
+
+"""

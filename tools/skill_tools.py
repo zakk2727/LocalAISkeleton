@@ -37,9 +37,19 @@ from knowledge_memory import (
     kb_ingest_path as km_kb_ingest_path,
     kb_search as km_kb_search,
 )
+
 from wikipedia_tool import search_wikipedia, extract_wikipedia_tables, wiki_ingest_article
 from conversation_insights import extract_session, resolve_session
 from web_search_tool import web_search, web_fetch_url
+
+from robinhood_tools import (
+    sim_get_account,
+    sim_place_order,
+    sim_get_order_history,
+    sim_manage_watchlist,
+    sim_get_stored_historicals,
+    rh_query_slice,
+)
 
 mcp = FastMCP("ARIA-tools")
 
@@ -53,12 +63,6 @@ CHECKPOINT_PATH = os.path.join(WORKSPACE_DIR, "_checkpoint.json")
 NOTES_DIR = os.path.join(WORKSPACE_DIR, "notes/")
 TMP_DIR = os.path.join(WORKSPACE_DIR, "tmp/")
 
-@mcp.tool()(search_wikipedia)
-@mcp.tool()(extract_wikipedia_tables)
-@mcp.tool()(wiki_ingest_article)
-@mcp.tool()(web_search)
-@mcp.tool()(web_fetch_url)
-
 def _memory_run(*args: str) -> dict[str, Any]:
     """Run the memory_store CLI and parse its JSON output."""
     cmd = ["python3", MEMORY_STORE_CLI, *[str(a) for a in args]]
@@ -66,6 +70,19 @@ def _memory_run(*args: str) -> dict[str, Any]:
     if proc.returncode != 0:
         raise RuntimeError(f"memory_store {args[0]} failed: {proc.stderr.strip()[:500]}")
     return json.loads(proc.stdout)
+
+mcp.tool()(search_wikipedia)
+mcp.tool()(extract_wikipedia_tables)
+mcp.tool()(wiki_ingest_article)
+mcp.tool()(web_search)
+mcp.tool()(web_fetch_url)
+
+mcp.tool()(sim_get_account)
+mcp.tool()(sim_place_order)
+mcp.tool()(sim_get_order_history)
+mcp.tool()(sim_manage_watchlist)
+mcp.tool()(sim_get_stored_historicals)
+mcp.tool()(rh_query_slice)
 
 @mcp.tool()
 async def memory_add(

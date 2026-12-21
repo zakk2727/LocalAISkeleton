@@ -35,7 +35,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from tools.knowledge_memory import index_agent_turn
 from trading.robinhood_sim import RobinhoodSimService
-from trading.rh_data_gateway import RobinhoodDataGateway
+from tools.rh_data_gateway import RobinhoodDataGateway
 
 # Caps concurrent bge-m3 embedding requests to avoid saturating CPU threads on port 8082
 _QDRANT_INDEX_SEM = asyncio.Semaphore(2)
