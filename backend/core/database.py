@@ -14,8 +14,6 @@ PG_PORT = int(os.environ.get("PG_PORT", "5432"))
 PG_DB = os.getenv("PG_DB")
 PG_USER = os.getenv("PG_USER")
 PG_PASS = os.getenv("PG_PASS")
-PG_CONNECT_TIMEOUT = int(os.environ.get("PG_CONNECT_TIMEOUT", "5"))
-PG_STATEMENT_TIMEOUT_MS = int(os.environ.get("PG_STATEMENT_TIMEOUT_MS", "30000"))
 
 class Database:
     pool: Optional[asyncpg.Pool] = None
