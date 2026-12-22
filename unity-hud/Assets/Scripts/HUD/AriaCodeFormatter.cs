@@ -15,6 +15,18 @@ namespace ARIA.HUD
             @"\b(import|from|as|def|class|async|await|return|if|elif|else|for|while|try|except|finally|with|raise|yield|lambda|pass|break|continue|in|is|not|and|or|None|True|False|self|cls)\b",
             RegexOptions.Compiled);
 
+        private static readonly Regex SqlKeywordRx = new Regex(
+            @"\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|FULL|CROSS|ON|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|DROP|TABLE|VIEW|INDEX|TRIGGER|FUNCTION|PROCEDURE|AS|AND|OR|NOT|IN|IS|NULL|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END|DISTINCT|UNION|ALL|EXISTS|BETWEEN|LIKE|ILIKE|WITH|RECURSIVE|PRIMARY|KEY|FOREIGN|REFERENCES|CONSTRAINT|DEFAULT|UNIQUE|CHECK|BEGIN|COMMIT|ROLLBACK|COALESCE|NULLIF|CAST|OVER|PARTITION|ROW_NUMBER|RANK|DENSE_RANK|LAG|LEAD)\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex JsonKeyRx = new Regex(
+            "\"([^\"\\\\]|\\\\.)*\"(?=\\s*:)",
+            RegexOptions.Compiled);
+
+        private static readonly Regex JsonBoolNullRx = new Regex(
+            @"\b(true|false|null)\b",
+            RegexOptions.Compiled);
+
         private static readonly Regex NumberRx = new Regex(@"\b\d+(\.\d+)?f?\b", RegexOptions.Compiled);
 
         public static string EscapeTmp(string raw)
@@ -28,7 +40,14 @@ namespace ARIA.HUD
         {
             if (string.IsNullOrEmpty(rawText)) return string.Empty;
             string ext = Path.GetExtension(filePath ?? "").ToLowerInvariant();
-            string[] lines = rawText.Replace("(\r\\)n", "\n").Split('\n');
+
+            string workingText = rawText.Replace("\r\n", "\n");
+            if (ext == ".json" && !isDiff)
+            {
+                workingText = PrettyPrintJson(workingText);
+            }
+
+            string[] lines = workingText.Split('\n');
             var sb = new StringBuilder(rawText.Length + lines.Length * 24);
 
             for (int i = 0; i < lines.Length; i++)
@@ -55,6 +74,8 @@ namespace ARIA.HUD
                     ".cs" => HighlightCSharpLine(line),
                     ".py" => HighlightPythonLine(line),
                     ".md" => HighlightMarkdownLine(line),
+                    ".sql" => HighlightSqlLine(line),
+                    ".json" => HighlightJsonLine(line),
                     _ => EscapeTmp(line)
                 };
 
@@ -100,6 +121,93 @@ namespace ARIA.HUD
             if (trimmed.StartsWith("- ") || trimmed.StartsWith("* "))
                 return $"<color={AriaHudTheme.HexWarningAmber}>{escaped}</color>";
             return escaped;
+        }
+
+        private static string HighlightSqlLine(string line)
+        {
+            string trimmed = line.TrimStart();
+            if (trimmed.StartsWith("--"))
+                return $"<color={AriaHudTheme.HexGoldMuted}>{EscapeTmp(line)}</color>";
+
+            string escaped = EscapeTmp(line);
+            escaped = NumberRx.Replace(escaped, m => $"<color={AriaHudTheme.HexEmerald}>{m.Value}</color>");
+            escaped = SqlKeywordRx.Replace(escaped, m => $"<color={AriaHudTheme.HexCyan}>{m.Value}</color>");
+            return escaped;
+        }
+
+        private static string HighlightJsonLine(string line)
+        {
+            string escaped = EscapeTmp(line);
+            escaped = NumberRx.Replace(escaped, m => $"<color={AriaHudTheme.HexEmerald}>{m.Value}</color>");
+            escaped = JsonBoolNullRx.Replace(escaped, m => $"<color={AriaHudTheme.HexWarningAmber}>{m.Value}</color>");
+            escaped = JsonKeyRx.Replace(escaped, m => $"<color={AriaHudTheme.HexCyan}>{m.Value}</color>");
+            return escaped;
+        }
+
+        private static string PrettyPrintJson(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return json;
+            var sb = new StringBuilder(json.Length * 2);
+            int indent = 0;
+            bool inQuotes = false;
+
+            for (int i = 0; i < json.Length; i++)
+            {
+                char ch = json[i];
+                if (ch == '"' && (i == 0 || json[i - 1] != '\\'))
+                {
+                    inQuotes = !inQuotes;
+                    sb.Append(ch);
+                    continue;
+                }
+
+                if (inQuotes)
+                {
+                    sb.Append(ch);
+                    continue;
+                }
+
+                switch (ch)
+                {
+                    case '{':
+                    case '[':
+                        sb.Append(ch);
+                        // Check if empty {} or []
+                        int nextNonSpace = i + 1;
+                        while (nextNonSpace < json.Length && char.IsWhiteSpace(json[nextNonSpace])) nextNonSpace++;
+                        if (nextNonSpace < json.Length && (json[nextNonSpace] == '}' || json[nextNonSpace] == ']'))
+                        {
+                            sb.Append(json[nextNonSpace]);
+                            i = nextNonSpace;
+                        }
+                        else
+                        {
+                            indent++;
+                            sb.Append('\n').Append(' ', indent * 2);
+                        }
+                        break;
+
+                    case '}':
+                    case ']':
+                        indent = System.Math.Max(0, indent - 1);
+                        sb.Append('\n').Append(' ', indent * 2).Append(ch);
+                        break;
+
+                    case ',':
+                        sb.Append(ch).Append('\n').Append(' ', indent * 2);
+                        break;
+
+                    case ':':
+                        sb.Append(": ");
+                        break;
+
+                    default:
+                        if (!char.IsWhiteSpace(ch))
+                            sb.Append(ch);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         /// <summary>

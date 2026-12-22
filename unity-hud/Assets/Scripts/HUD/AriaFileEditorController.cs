@@ -24,7 +24,7 @@ namespace ARIA.HUD
         [Header("References")]
         [SerializeField] private AriaHudPanelsBuilder panelsBuilder;
         [SerializeField] private string backendBaseUrl = "http://localhost:8001";
-        [SerializeField] private string defaultRoot = "workspace";
+        [SerializeField] private string defaultRoot = "ai-platform";
 
         [Header("Streaming & Chunking")]
         [SerializeField] private float streamFlushInterval = 0.066f; // ~15 Hz throttle
@@ -198,51 +198,71 @@ namespace ARIA.HUD
 
         private void BuildEditorUI(RectTransform body)
         {
+            // Opaque dark backing so the 3D core orb doesn't bleed through code text
+            var bgImg = body.GetComponent<Image>();
+            if (bgImg == null) bgImg = body.gameObject.AddComponent<Image>();
+            bgImg.color = new Color32(10, 12, 16, 248);
+
             // Top Toolbar
-            var topBar = CreateBox(body, "EditorTopBar", AriaHudTheme.HeaderBg,
-                new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(12f, -48f), new Vector2(-12f, -10f));
+            var topBar = CreateBox(body, "EditorTopBar", new Color32(18, 22, 28, 255),
+                new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(12f, -50f), new Vector2(-12f, -10f));
 
             _headerStatusText = CreateText(topBar, "ActiveFileLabel", 11.5f, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, AriaHudTheme.GoldPrimary);
             _headerStatusText.rectTransform.offsetMin = new Vector2(12f, 0f);
-            _headerStatusText.rectTransform.offsetMax = new Vector2(-460f, 0f);
+            _headerStatusText.rectTransform.offsetMax = new Vector2(-470f, 0f);
             _headerStatusText.text = "NO FILE SELECTED";
 
             _lockBadgeText = CreateText(topBar, "LockBadge", 10.5f, FontStyles.Bold, TextAlignmentOptions.MidlineRight, AriaHudTheme.StatusCompleted);
             _lockBadgeText.rectTransform.offsetMin = new Vector2(0f, 0f);
-            _lockBadgeText.rectTransform.offsetMax = new Vector2(-280f, 0f);
+            _lockBadgeText.rectTransform.offsetMax = new Vector2(-285f, 0f);
             _lockBadgeText.text = "[READY]";
 
             _editToggleBtn = panelsBuilder.CreateButton(topBar, "EditToggleBtn", "[MODE: VIEW]",
-                new Vector2(1f, 0.5f), new Vector2(-150f, 0f), new Vector2(120f, 26f));
+                new Vector2(1f, 0.5f), new Vector2(-148f, 0f), new Vector2(122f, 26f));
             _editToggleBtn.GetComponent<RectTransform>().pivot = new Vector2(1f, 0.5f);
             _editToggleLabel = _editToggleBtn.GetComponentInChildren<TextMeshProUGUI>();
             _editToggleBtn.onClick.AddListener(ToggleEditMode);
 
             _saveBtn = panelsBuilder.CreateButton(topBar, "SaveBtn", "[SAVE DISK]",
-                new Vector2(1f, 0.5f), new Vector2(-10f, 0f), new Vector2(130f, 26f));
+                new Vector2(1f, 0.5f), new Vector2(-10f, 0f), new Vector2(128f, 26f));
             _saveBtn.GetComponent<RectTransform>().pivot = new Vector2(1f, 0.5f);
             _saveBtn.onClick.AddListener(() => StartCoroutine(SaveActiveFile()));
 
-            // Left Pane: Collapsible File Tree + CRUD
-            var treePane = CreateBox(body, "FileTreePane", AriaHudTheme.PanelBg,
-                new Vector2(0f, 0f), new Vector2(0.28f, 1f), new Vector2(12f, 12f), new Vector2(-6f, -56f));
+            // Left Pane: Collapsible File Tree + CRUD (32% width, opaque)
+            var treePane = CreateBox(body, "FileTreePane", new Color32(14, 17, 22, 255),
+                new Vector2(0f, 0f), new Vector2(0.32f, 1f), new Vector2(12f, 12f), new Vector2(-6f, -58f));
 
             _newNodeInput = CreateInputField(treePane, "NewNodeInput", "",
-                new Vector2(0.5f, 1f), new Vector2(0f, -8f), new Vector2(320f, 24f), "path/file.py or dir/");
+                new Vector2(0.5f, 1f), new Vector2(0f, -8f), new Vector2(360f, 26f), "path/file.py or dir/");
+            var inputRt = _newNodeInput.GetComponent<RectTransform>();
+            inputRt.anchorMin = new Vector2(0f, 1f);
+            inputRt.anchorMax = new Vector2(1f, 1f);
+            inputRt.pivot = new Vector2(0.5f, 1f);
+            inputRt.offsetMin = new Vector2(10f, -34f);
+            inputRt.offsetMax = new Vector2(-10f, -8f);
 
-            var addFileBtn = panelsBuilder.CreateButton(treePane, "AddFileBtn", "[+ FILE]",
-                new Vector2(0f, 1f), new Vector2(10f, -38f), new Vector2(96f, 22f));
-            addFileBtn.GetComponent<RectTransform>().pivot = new Vector2(0f, 1f);
+            // CRUD Button Row anchored cleanly inside treePane
+            var crudRow = new GameObject("CrudRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            crudRow.transform.SetParent(treePane, false);
+            var crudRt = crudRow.GetComponent<RectTransform>();
+            crudRt.anchorMin = new Vector2(0f, 1f);
+            crudRt.anchorMax = new Vector2(1f, 1f);
+            crudRt.pivot = new Vector2(0.5f, 1f);
+            crudRt.offsetMin = new Vector2(10f, -64f);
+            crudRt.offsetMax = new Vector2(-10f, -40f);
+            var hlg = crudRow.GetComponent<HorizontalLayoutGroup>();
+            hlg.spacing = 6f;
+            hlg.childControlWidth = true;
+            hlg.childControlHeight = true;
+            hlg.childForceExpandWidth = true;
+
+            var addFileBtn = panelsBuilder.CreateButton(crudRow.transform, "AddFileBtn", "[+ FILE]", Vector2.zero, Vector2.zero, Vector2.zero);
             addFileBtn.onClick.AddListener(() => CreateNodeFromInput(false));
 
-            var addDirBtn = panelsBuilder.CreateButton(treePane, "AddDirBtn", "[+ DIR]",
-                new Vector2(0f, 1f), new Vector2(114f, -38f), new Vector2(96f, 22f));
-            addDirBtn.GetComponent<RectTransform>().pivot = new Vector2(0f, 1f);
+            var addDirBtn = panelsBuilder.CreateButton(crudRow.transform, "AddDirBtn", "[+ DIR]", Vector2.zero, Vector2.zero, Vector2.zero);
             addDirBtn.onClick.AddListener(() => CreateNodeFromInput(true));
 
-            var delBtn = panelsBuilder.CreateButton(treePane, "DelNodeBtn", "[DEL]",
-                new Vector2(1f, 1f), new Vector2(-10f, -38f), new Vector2(86f, 22f));
-            delBtn.GetComponent<RectTransform>().pivot = new Vector2(1f, 1f);
+            var delBtn = panelsBuilder.CreateButton(crudRow.transform, "DelNodeBtn", "[DEL]", Vector2.zero, Vector2.zero, Vector2.zero);
             delBtn.GetComponent<Image>().color = AriaHudTheme.DangerBg;
             delBtn.onClick.AddListener(() =>
             {
@@ -250,21 +270,37 @@ namespace ARIA.HUD
                     StartCoroutine(DeleteNode(_activePath));
             });
 
-            panelsBuilder.CreateScrollArea(treePane, new Vector2(8f, 8f), new Vector2(-8f, -68f), out _treeContent);
+            panelsBuilder.CreateScrollArea(treePane, new Vector2(8f, 8f), new Vector2(-8f, -72f), out _treeContent);
 
-            // Right Pane: Multi-Block Chunked Viewer + TMP_InputField Editor
-            var codePane = CreateBox(body, "CodeViewerPane", AriaHudTheme.HeaderBgSolid,
-                new Vector2(0.28f, 0f), new Vector2(1f, 1f), new Vector2(6f, 12f), new Vector2(-12f, -56f));
+            // Right Pane: Opaque Multi-Block Chunked Viewer + TMP_InputField Editor
+            var codePane = CreateBox(body, "CodeViewerPane", new Color32(11, 14, 19, 255),
+                new Vector2(0.32f, 0f), new Vector2(1f, 1f), new Vector2(6f, 12f), new Vector2(-12f, -58f));
 
             var scroll = panelsBuilder.CreateScrollArea(codePane, new Vector2(10f, 10f), new Vector2(-10f, -10f), out _viewerContent);
             _viewerScrollRect = scroll;
 
-            // Plain-text editor overlay (activated when user switches to EDIT mode while unlocked)
+            if (_viewerContent != null)
+            {
+                _viewerContent.pivot = new Vector2(0f, 1f);
+                _viewerContent.anchorMin = new Vector2(0f, 1f);
+                _viewerContent.anchorMax = new Vector2(0f, 1f);
+
+                if (_viewerContent.TryGetComponent<VerticalLayoutGroup>(out var vlg))
+                {
+                    vlg.childAlignment = TextAnchor.UpperLeft;
+                    vlg.childControlWidth = true;
+                    vlg.childForceExpandWidth = false;
+                    vlg.padding = new RectOffset(6, 12, 4, 12);
+                }
+            }
+
             _editorInputField = CreateMultilineEditor(codePane, "CodeEditorInput");
+            SetEditorVisible(false);
             _editorInputField.gameObject.SetActive(false);
 
             UpdateLockUI();
         }
+
 
         // --- Rendering: Sliding Window (Streaming) vs Multi-Block TMP Chunking (Completed) ---
 
@@ -295,6 +331,10 @@ namespace ARIA.HUD
             {
                 int idx = _viewerTextBlocks.Count;
                 var txt = CreateText(_viewerContent, $"CodeBlock_{idx}", 11.5f, FontStyles.Normal, TextAlignmentOptions.TopLeft, AriaHudTheme.TextWarm);
+                var rt = txt.rectTransform;
+                rt.anchorMin = new Vector2(0f, 1f);
+                rt.anchorMax = new Vector2(0f, 1f);
+                rt.pivot = new Vector2(0f, 1f);
                 txt.richText = true;
                 txt.textWrappingMode = TextWrappingModes.NoWrap;
                 var fitter = txt.gameObject.AddComponent<ContentSizeFitter>();
@@ -322,12 +362,13 @@ namespace ARIA.HUD
             {
                 _editorInputField.text = _rawContent;
                 _editorInputField.gameObject.SetActive(true);
+                SetEditorVisible(true);
                 _viewerScrollRect.gameObject.SetActive(false);
             }
             else
             {
                 _rawContent = _editorInputField.text;
-                _editorInputField.gameObject.SetActive(false);
+                SetEditorVisible(false);
                 _viewerScrollRect.gameObject.SetActive(true);
                 RenderFullDocumentChunked();
             }
@@ -402,6 +443,8 @@ namespace ARIA.HUD
                 var lbl = btn.GetComponentInChildren<TextMeshProUGUI>();
                 lbl.alignment = TextAlignmentOptions.MidlineLeft;
                 lbl.fontSize = 10.5f;
+                lbl.textWrappingMode = TextWrappingModes.NoWrap;
+                lbl.overflowMode = TextOverflowModes.Ellipsis;
                 lbl.rectTransform.offsetMin = new Vector2(8f, 0f);
                 lbl.rectTransform.offsetMax = new Vector2(-8f, 0f);
                 _treeRowPool.Add(btn);
@@ -452,12 +495,23 @@ namespace ARIA.HUD
                 _activePath = node.path;
                 _isEditMode = false;
                 _isDiffView = false;
+                SetEditorVisible(false);
                 _editorInputField.gameObject.SetActive(false);
                 _viewerScrollRect.gameObject.SetActive(true);
                 RebuildTreeRows();
                 UpdateLockUI();
                 StartCoroutine(FetchFileContent(node.path));
             }
+        }
+
+        private void SetEditorVisible(bool visible)
+        {
+            if (_editorInputField == null) return;
+            // Toggle the ScrollRect root container (two levels above EditorContent)
+            GameObject editorRoot = _editorInputField.transform.parent != null && _editorInputField.transform.parent.parent != null
+                ? _editorInputField.transform.parent.parent.gameObject
+                : _editorInputField.gameObject;
+            editorRoot.SetActive(visible);
         }
 
         private IEnumerator FetchFileContent(string path)
@@ -603,28 +657,65 @@ namespace ARIA.HUD
 
         private TMP_InputField CreateMultilineEditor(Transform parent, string name)
         {
-            var go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(TMP_InputField));
-            go.transform.SetParent(parent, false);
-            var rt = go.GetComponent<RectTransform>();
-            rt.anchorMin = Vector2.zero;
-            rt.anchorMax = Vector2.one;
-            rt.offsetMin = new Vector2(10f, 10f);
-            rt.offsetMax = new Vector2(-10f, -10f);
-            go.GetComponent<Image>().color = AriaHudTheme.PanelBgSolid;
+            // Ensure parent codePane clips any child text strictly to its bounds
+            if (parent.GetComponent<RectMask2D>() == null)
+                parent.gameObject.AddComponent<RectMask2D>();
 
-            var ta = new GameObject("TextArea", typeof(RectTransform), typeof(RectMask2D));
-            ta.transform.SetParent(go.transform, false);
-            var taRt = ta.GetComponent<RectTransform>();
-            taRt.anchorMin = Vector2.zero;
-            taRt.anchorMax = Vector2.one;
+            var rootGo = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(ScrollRect), typeof(RectMask2D));
+            rootGo.transform.SetParent(parent, false);
+            var rootRt = rootGo.GetComponent<RectTransform>();
+            rootRt.anchorMin = Vector2.zero;
+            rootRt.anchorMax = Vector2.one;
+            rootRt.offsetMin = new Vector2(10f, 10f);
+            rootRt.offsetMax = new Vector2(-10f, -10f);
+            rootGo.GetComponent<Image>().color = new Color32(11, 14, 19, 255);
 
-            var txt = CreateText(ta.transform, "Text", 11.5f, FontStyles.Normal, TextAlignmentOptions.TopLeft, AriaHudTheme.TextWarm);
+            var viewportGo = new GameObject("Viewport", typeof(RectTransform), typeof(RectMask2D));
+            viewportGo.transform.SetParent(rootGo.transform, false);
+            var vpRt = viewportGo.GetComponent<RectTransform>();
+            vpRt.anchorMin = Vector2.zero;
+            vpRt.anchorMax = Vector2.one;
+            vpRt.offsetMin = new Vector2(6f, 6f);
+            vpRt.offsetMax = new Vector2(-6f, -6f);
+
+            var contentGo = new GameObject("EditorContent", typeof(RectTransform), typeof(TMP_InputField));
+            contentGo.transform.SetParent(viewportGo.transform, false);
+            var contentRt = contentGo.GetComponent<RectTransform>();
+            contentRt.anchorMin = new Vector2(0f, 1f);
+            contentRt.anchorMax = new Vector2(1f, 1f);
+            contentRt.pivot = new Vector2(0f, 1f);
+            contentRt.anchoredPosition = Vector2.zero;
+            contentRt.sizeDelta = new Vector2(0f, 600f);
+
+            var txt = CreateText(contentGo.transform, "Text", 11.5f, FontStyles.Normal, TextAlignmentOptions.TopLeft, AriaHudTheme.TextWarm);
             txt.richText = false;
+            txt.textWrappingMode = TextWrappingModes.Normal;
+            var txtRt = txt.rectTransform;
+            txtRt.anchorMin = Vector2.zero;
+            txtRt.anchorMax = Vector2.one;
+            txtRt.offsetMin = Vector2.zero;
+            txtRt.offsetMax = Vector2.zero;
 
-            var input = go.GetComponent<TMP_InputField>();
+            var fitter = contentGo.AddComponent<ContentSizeFitter>();
+            fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+            fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+            var scroll = rootGo.GetComponent<ScrollRect>();
+            scroll.viewport = vpRt;
+            scroll.content = contentRt;
+            scroll.horizontal = false;
+            scroll.vertical = true;
+            scroll.movementType = ScrollRect.MovementType.Clamped;
+            scroll.scrollSensitivity = 28f;
+
+            var input = contentGo.GetComponent<TMP_InputField>();
             input.lineType = TMP_InputField.LineType.MultiLineNewline;
-            input.textViewport = taRt;
+            input.textViewport = vpRt;
             input.textComponent = txt;
+            input.customCaretColor = true;
+            input.caretColor = AriaHudTheme.GoldPrimary;
+            input.selectionColor = new Color32(232, 155, 60, 70);
+
             return input;
         }
 

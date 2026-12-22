@@ -3527,6 +3527,8 @@ MonoBehaviour:
   dragSensitivity: 0.22
   snapSmoothTime: 0.16
   swipeVelocityThreshold: 180
+  coreOrbTransform: {fileID: 1744636672}
+  orbBackgroundDistance: 8.5
 --- !u!1 &917109209
 GameObject:
   m_ObjectHideFlags: 0

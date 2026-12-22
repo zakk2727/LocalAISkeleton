@@ -26,6 +26,10 @@ namespace ARIA.HUD
         [SerializeField] private float snapSmoothTime = 0.16f;
         [SerializeField] private float swipeVelocityThreshold = 180f;
 
+        [Header("Core Orb Depth Placement")]
+        [SerializeField] private Transform coreOrbTransform;
+        [SerializeField] private float orbBackgroundDistance = 8.5f; // Greater than stationRadius (~5.5f) so orb stays behind canvases
+
         public RoomStation CurrentStation { get; private set; } = RoomStation.FrontCore;
         public event Action<RoomStation> OnStationChanged;
 
@@ -35,6 +39,15 @@ namespace ARIA.HUD
         private bool _isDragging;
         private float _lastPointerX;
         private float _dragDeltaVelocity;
+
+        private void Start()
+        {
+            if (coreOrbTransform == null)
+            {
+                var vis = FindFirstObjectByType<AriaCoreVisualizer>();
+                if (vis != null) coreOrbTransform = vis.transform;
+            }
+        }
 
         private void Update()
         {
@@ -48,6 +61,10 @@ namespace ARIA.HUD
 
             transform.localRotation = Quaternion.Euler(0f, _currentYaw, 0f);
             UpdateWallVisibility();
+            if (coreOrbTransform != null)
+            {
+                coreOrbTransform.position = transform.position + transform.forward * orbBackgroundDistance;
+            }
         }
 
         private void UpdateWallVisibility()

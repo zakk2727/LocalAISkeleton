@@ -12,6 +12,8 @@ from core.database import db
 from dotenv import load_dotenv
 from mcp_manager import MCPToolManager
 from trading.robinhood_sim import RobinhoodSimService
+from file_sync_router import ToolCallFileStreamer, set_file_generating
+
 
 _active_orchestrator: ContextVar[Optional["SubAgentOrchestrator"]] = ContextVar("_active_orchestrator", default=None)
 _active_worker_ctx: ContextVar[Optional[Dict[str, str]]] = ContextVar("_active_worker_ctx", default=None)
@@ -788,6 +790,7 @@ class SubAgentOrchestrator:
                             existing_names.add(starter_name)
             
             slot_ctx_limit = await Adapter.get_slot_ctx_size(model_name, headroom_ratio=0.80)
+            file_streamer = ToolCallFileStreamer()
 
             final_text = ""
             for step in range(1, max_steps + 1):
@@ -823,6 +826,7 @@ class SubAgentOrchestrator:
 
                 assistant_text = ""
                 tool_calls: List[Dict[str, Any]] = []
+                file_streamer = ToolCallFileStreamer()
 
                 async for ev in Adapter.call_llm_events(
                     model_name=model_name,
@@ -835,6 +839,13 @@ class SubAgentOrchestrator:
                     ev_type = ev.get("type")
                     if ev_type == "content":
                         assistant_text += ev.get("chunk", "")
+                    elif ev_type == "tool_call_delta":
+                        await file_streamer.feed_delta(
+                            self.session,
+                            ev.get("index", 0),
+                            ev.get("name"),
+                            ev.get("arguments_delta"),
+                        )
                     elif ev_type == "tool_call":
                         tool_calls.append(ev["tool_call"])
 
@@ -923,6 +934,10 @@ class SubAgentOrchestrator:
                     assistant_text.strip()
                     or f"Reached max step limit ({max_steps})."
                 )
+                
+            for rel_p in file_streamer.get_tracked_paths():
+                set_file_generating(rel_p, False)
+                await self.session.emit("file_stream_end", path=rel_p)
 
             if db.pool and tid is not None:
                 async with db.pool.acquire() as conn:
@@ -1036,6 +1051,9 @@ class SubAgentOrchestrator:
                 payload={"summary": f"Sub-agent failed with error: {err_msg}"},
                 )
         finally:
+            for rel_p in file_streamer.get_tracked_paths():
+                set_file_generating(rel_p, False)
+                await self.session.emit("file_stream_end", path=rel_p)
             _active_worker_ctx.reset(ctx_token)
             RobinhoodSimService.reset_process(proc_token)
             RobinhoodSimService.reset_subagent(sub_token)
