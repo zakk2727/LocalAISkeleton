@@ -4701,6 +4701,7 @@ GameObject:
   - component: {fileID: 1792367758}
   - component: {fileID: 1792367759}
   - component: {fileID: 1792367760}
+  - component: {fileID: 1792367761}
   m_Layer: 5
   m_Name: Canvas
   m_TagString: Untagged
@@ -4848,7 +4849,7 @@ MonoBehaviour:
   subAgentTraceBody: {fileID: 0}
   subAgentTraceCloseBtn: {fileID: 0}
   attachmentUploader: {fileID: 1792367758}
-  tradingSim: {fileID: 0}
+  tradingSim: {fileID: 1792367760}
   micButtonLabel: {fileID: 0}
   voiceRecorder: {fileID: 1792367759}
   reasoningEffortLabel: {fileID: 0}
@@ -4945,6 +4946,24 @@ MonoBehaviour:
   featureManager: {fileID: 1792367755}
   backendBaseUrl: http://localhost:8001
   pollIntervalSeconds: 5
+--- !u!114 &1792367761
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1792367749}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 31f996a19ca51dc45ae29983909a1c61, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ARIA.HUD.AriaFileEditorController
+  panelsBuilder: {fileID: 1792367754}
+  backendBaseUrl: http://localhost:8001
+  defaultRoot: workspace
+  streamFlushInterval: 0.066
+  streamWindowLines: 120
+  charsPerTmpBlock: 6500
 --- !u!1 &1886668517
 GameObject:
   m_ObjectHideFlags: 0
@@ -7617,6 +7636,7 @@ MonoBehaviour:
   contextTelemetryText: {fileID: 0}
   coreVisualizer: {fileID: 1744636673}
   featureManager: {fileID: 1792367755}
+  fileEditorController: {fileID: 0}
   _isReasoning: 0
 --- !u!1660057539 &9223372036854775807
 SceneRoots:

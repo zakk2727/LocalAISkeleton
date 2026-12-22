@@ -30,6 +30,14 @@ public class AriaPacket
     public string name;
     public AriaToolCall tool;
     public AriaMetrics metrics;
+
+    // File Sync / Live Editor fields
+    public string path;
+    public string mode;
+    public string old_string;
+    public string new_string;
+    public string @event;
+    public bool is_dir;
 }
 
 public class AriaEventRouter : MonoBehaviour
@@ -42,12 +50,16 @@ public class AriaEventRouter : MonoBehaviour
     [SerializeField] private TMP_Text contextTelemetryText;
     [SerializeField] private AriaCoreVisualizer coreVisualizer;
     public ARIA.HUD.AriaHudFeatureManager featureManager;
+    public ARIA.HUD.AriaFileEditorController fileEditorController;
 
     private readonly ConcurrentQueue<string> _incomingQueue = new ConcurrentQueue<string>();
     public bool _isReasoning = false;
 
     private void Start()
     {
+        if (fileEditorController == null)
+            fileEditorController = FindAnyObjectByType<ARIA.HUD.AriaFileEditorController>();
+
         if (statusBadge != null)
             statusBadge.text = "CONNECTING // LINKING...";
 
@@ -79,11 +91,66 @@ public class AriaEventRouter : MonoBehaviour
                 continue;
             }
 
+            if (TryRouteFileSyncEvent(rawJson))
+            {
+                continue;
+            }
+
             if (featureManager != null)
             {
                 featureManager.HandleBackendEvent(rawJson);
             }
         }
+    }
+
+    private bool TryRouteFileSyncEvent(string rawJson)
+    {
+        if (!rawJson.Contains("\"file_stream_") && !rawJson.Contains("\"fs_disk_event\""))
+            return false;
+
+        if (fileEditorController == null)
+            fileEditorController = FindAnyObjectByType<ARIA.HUD.AriaFileEditorController>();
+
+        if (fileEditorController == null)
+            return true;
+
+        try
+        {
+            AriaPacket pkt = JsonUtility.FromJson<AriaPacket>(rawJson);
+            if (pkt == null || string.IsNullOrEmpty(pkt.type))
+                return false;
+
+            switch (pkt.type)
+            {
+                case "file_stream_start":
+                    fileEditorController.OnFileStreamStart(
+                        pkt.path,
+                        pkt.mode,
+                        pkt.content,
+                        pkt.old_string,
+                        pkt.new_string
+                    );
+                    return true;
+
+                case "file_stream_chunk":
+                    fileEditorController.OnFileStreamChunk(pkt.path, pkt.chunk);
+                    return true;
+
+                case "file_stream_end":
+                    fileEditorController.OnFileStreamEnd(pkt.path);
+                    return true;
+
+                case "fs_disk_event":
+                    fileEditorController.OnDiskWatcherEvent(pkt.@event, pkt.path, pkt.is_dir);
+                    return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"[AriaEventRouter] Failed to parse file sync event: {ex.Message}");
+        }
+
+        return false;
     }
 
     public void HandleUserSubmit(string text)

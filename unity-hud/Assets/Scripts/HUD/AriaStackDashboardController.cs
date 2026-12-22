@@ -98,6 +98,25 @@ namespace ARIA.HUD
             public float latency_ms;
         }
 
+        private IEnumerator Start()
+        {
+            if (panelsBuilder == null) panelsBuilder = GetComponent<AriaHudPanelsBuilder>();
+            if (featureManager == null) featureManager = GetComponent<AriaHudFeatureManager>();
+
+            // Wait for BuildSecondarySectorsRoutine frame 1 to create RightDashboardsRoot
+            while (panelsBuilder != null && panelsBuilder.RightDashboardsRoot == null)
+                yield return null;
+
+            if (panelsBuilder == null || panelsBuilder.RightDashboardsRoot == null) yield break;
+
+            Transform oldPlaceholder = panelsBuilder.RightDashboardsRoot.Find("PlaceholderDrawer");
+            if (oldPlaceholder != null) Destroy(oldPlaceholder.gameObject);
+
+            BuildRightDashboards(panelsBuilder.RightDashboardsRoot);
+            ApplyConnectionLockout(false);
+            StartCoroutine(PollMetricsLoop());
+        }
+        /*
         private void Start()
         {
             if (panelsBuilder == null) panelsBuilder = GetComponent<AriaHudPanelsBuilder>();
@@ -111,7 +130,7 @@ namespace ARIA.HUD
             ApplyConnectionLockout(false);
             StartCoroutine(PollMetricsLoop());
         }
-
+        */
         private void Update()
         {
             bool mainHudConnected = featureManager != null &&

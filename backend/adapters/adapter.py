@@ -221,18 +221,31 @@ class Adapter:
                     if delta.get("content"):
                         yield {"type": "content", "chunk": delta["content"]}
 
-                    # 3. Accumulate streamed tool call chunks
+                    # 3. Accumulate and stream tool call chunks in real time
                     for tc in delta.get("tool_calls", []):
                         idx = tc["index"]
+                        fn_name = tc.get("function", {}).get("name", "")
+                        fn_args = tc.get("function", {}).get("arguments", "")
+
                         if idx not in tool_buffers:
                             tool_buffers[idx] = {
                                 "id": tc.get("id", ""),
-                                "name": tc.get("function", {}).get("name", ""),
+                                "name": fn_name,
                                 "arguments": "",
                             }
-                        if tc.get("function", {}).get("arguments"):
-                            tool_buffers[idx]["arguments"] += tc["function"]["arguments"]
+                        elif fn_name and not tool_buffers[idx]["name"]:
+                            tool_buffers[idx]["name"] = fn_name
 
+                        if fn_args:
+                            tool_buffers[idx]["arguments"] += fn_args
+
+                        if fn_name or fn_args:
+                            yield {
+                                "type": "tool_call_delta",
+                                "index": idx,
+                                "name": fn_name,
+                                "arguments_delta": fn_args,
+                            }
         # 4. Yield completed tool calls after stream finishes
         for tc in tool_buffers.values():
             yield {"type": "tool_call", "tool_call": tc}

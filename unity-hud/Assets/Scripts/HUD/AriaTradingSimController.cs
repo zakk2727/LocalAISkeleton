@@ -122,6 +122,51 @@ namespace ARIA.HUD
             foreach (string sym in _watchlists[0].symbols)
                 AddAsset(sym, 100f);
 
+            if (panelsBuilder != null)
+            {
+                if (panelsBuilder.IsLeftAdminBuilt)
+                    InitializeTradingWindow();
+                else
+                    panelsBuilder.OnLeftAdminBuilt += InitializeTradingWindow;
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (panelsBuilder != null)
+                panelsBuilder.OnLeftAdminBuilt -= InitializeTradingWindow;
+        }
+
+        private void InitializeTradingWindow()
+        {
+            if (panelsBuilder == null || panelsBuilder.TradingWindowBody == null) return;
+
+            BuildTradingTerminalUI(panelsBuilder.TradingWindowBody);
+            foreach (var asset in _assets)
+                EnsureAssetRow(asset.symbol);
+
+            UpdateRangeButtonHighlight();
+            RefreshAllUI();
+            StartCoroutine(InitialLoadAndPollRoutine());
+        }
+
+        /*
+        private void Start()
+        {
+            if (panelsBuilder == null) panelsBuilder = GetComponent<AriaHudPanelsBuilder>();
+            if (featureManager == null) featureManager = GetComponent<AriaHudFeatureManager>();
+
+            _watchlists.Add(new RhWatchlistInfo
+            {
+                list_id = "local_postgres",
+                display_name = "SANDBOX // POSTGRES",
+                owner_type = "custom",
+                symbols = new List<string> { "NVDA", "AAPL", "TSLA", "MSFT", "SPY", "BTC-USD" }
+            });
+
+            foreach (string sym in _watchlists[0].symbols)
+                AddAsset(sym, 100f);
+
             if (panelsBuilder != null && panelsBuilder.TradingWindowBody != null)
             {
                 BuildTradingTerminalUI(panelsBuilder.TradingWindowBody);
@@ -133,6 +178,7 @@ namespace ARIA.HUD
                 StartCoroutine(InitialLoadAndPollRoutine());
             }
         }
+        */
 
         private void AddAsset(string sym, float seedPrice)
         {

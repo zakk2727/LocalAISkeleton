@@ -127,13 +127,13 @@ namespace ARIA.HUD
             }
 
             if (subAgentTraceDrawer != null)
-            {
                 subAgentTraceDrawer.SetActive(false);
-            }
+
+            // Panels boot collapsed via startMinimized = true
+            _zenMode = true;
 
             StartCoroutine(FetchModelsRoutine());
             StartCoroutine(FetchConversationsRoutine());
-            ToggleZenMode();
         }
 
         private void Update()

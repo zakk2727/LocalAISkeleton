@@ -37,6 +37,20 @@ from tools.knowledge_memory import index_agent_turn
 from trading.robinhood_sim import RobinhoodSimService
 from tools.rh_data_gateway import RobinhoodDataGateway
 
+from file_sync_router import (
+    router as file_sync_router,
+    start_file_watcher,
+    stop_file_watcher,
+    register_ws_session,
+    unregister_ws_session,
+    set_file_generating,
+    to_rel_path,
+    resolve_safe_path,
+    ToolCallFileStreamer,
+)
+
+FILE_WRITE_TOOLS = {"write_file", "edit_file", "write_skill_file", "dump_to_tmp"}
+
 # Caps concurrent bge-m3 embedding requests to avoid saturating CPU threads on port 8082
 _QDRANT_INDEX_SEM = asyncio.Semaphore(2)
 
@@ -76,6 +90,7 @@ async def lifespan(app: FastAPI):
     await db.connect()
     await SubAgentOrchestrator.ensure_schema()
     await RobinhoodSimService.ensure_schema()
+    start_file_watcher(asyncio.get_running_loop())
     await RobinhoodDataGateway.cleanup_stale_data(db.pool)
     rh_cleanup_task = asyncio.create_task(RobinhoodDataGateway.run_periodic_cleanup(interval_seconds=21600))
 
@@ -95,6 +110,7 @@ async def lifespan(app: FastAPI):
             pass
         if _TTS_HTTP_CLIENT and not _TTS_HTTP_CLIENT.is_closed:
             await _TTS_HTTP_CLIENT.aclose()
+        stop_file_watcher()
         await mcp_manager.shutdown()
         await db.disconnect()
 
@@ -104,6 +120,7 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"],)
 app.include_router(metrics_router)
 app.include_router(upload_router)
+app.include_router(file_sync_router)
 
 # Initialize the processor
 processor = ContextProcessor(max_tokens=131072)
@@ -1003,6 +1020,7 @@ class AgentSession:
                 reasoning_chunks: List[str] = []
                 tool_calls: List[Dict] = []
                 token_tick = 0
+                file_streamer = ToolCallFileStreamer()
 
                 async for event in Adapter.call_llm_events(
                     model_name=model_name,
@@ -1065,6 +1083,15 @@ class AgentSession:
                                 timings=event.get("timings", {}),
                                 total_context_tokens=event.get("total_context_tokens", 0),
                                 max_slot_tokens=slot_ctx_limit,
+                            )
+                            
+                    elif ev_type == "tool_call_delta":
+                        if not is_detached():
+                            await file_streamer.feed_delta(
+                                self,
+                                event.get("index", 0),
+                                event.get("name"),
+                                event.get("arguments_delta"),
                             )
 
                 if not is_detached():
@@ -1168,7 +1195,32 @@ class AgentSession:
                         if not is_detached():
                             await self.emit("status_update", content=f"Running tool: {t_name}...")
                         try:
+                            if t_name in FILE_WRITE_TOOLS:
+                                try:
+                                    parsed = json.loads(t_args or "{}")
+                                    raw_p = parsed.get("file_path") or (
+                                        f"skills/{parsed.get('skill_name')}/{parsed.get('subpath', 'SKILL.md')}"
+                                        if t_name == "write_skill_file"
+                                        else f"workspace/tmp/{parsed.get('name', 'dump')}.md"
+                                    )
+                                    rel_p = to_rel_path(resolve_safe_path(raw_p))
+                                    set_file_generating(rel_p, True)
+                                    await self.emit(
+                                        "file_stream_start",
+                                        path=rel_p,
+                                        mode="diff" if t_name == "edit_file" else "write",
+                                        content=parsed.get("content", "") if t_name != "edit_file" else "",
+                                        old_string=parsed.get("old_string", ""),
+                                        new_string=parsed.get("new_string", ""),
+                                    )
+                                except Exception:
+                                    rel_p = None
                             tool_result = await mcp_manager.execute_tool(t_name, t_args)
+                            
+                            # Immediately after mcp_manager.execute_tool(...) finishes:
+                            if t_name in FILE_WRITE_TOOLS and rel_p:
+                                set_file_generating(rel_p, False)
+                                await self.emit("file_stream_end", path=rel_p)
                         except Exception as tool_err:
                             tool_result = json.dumps({"error": f"Tool '{t_name}' failed: {tool_err}"})
                         tool_result_str = str(tool_result)
@@ -1199,6 +1251,10 @@ class AgentSession:
 
                 if not is_detached():
                     self.schedule_metadata_emit(include_active_draft=False)
+                    
+                for rel_p in file_streamer.get_tracked_paths():
+                    set_file_generating(rel_p, False)
+                    await self.emit("file_stream_end", path=rel_p)
 
         except asyncio.CancelledError:
             raise
@@ -1229,6 +1285,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
     await websocket.accept()
     default_model = (settings.instances[0].name if settings.instances else "ARIA-27B-Multimodal")
     session = AgentSession(websocket, session_id=session_id, user_id=user_id)
+    register_ws_session(session)
     
     if session_id:
         await session.load_existing_history()
@@ -1576,6 +1633,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: Optional[str] = Q
     finally:
         work_task.cancel()
         impulse_task.cancel()
+        unregister_ws_session(session)
         await session.barge_in()
         await session.orchestrator.cancel_all()
         await session.orchestrator.stop_bus_listener()

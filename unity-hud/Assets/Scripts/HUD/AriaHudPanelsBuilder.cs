@@ -1,3 +1,5 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
@@ -23,6 +25,10 @@ namespace ARIA.HUD
         private AriaHudFeatureManager _mgr;
         private int _leftDockCount;
 
+        public bool IsLeftAdminBuilt { get; private set; }
+        public event Action OnLeftAdminBuilt;
+
+        /*
         private void Awake()
         {
             _mgr = GetComponent<AriaHudFeatureManager>();
@@ -58,6 +64,86 @@ namespace ARIA.HUD
             var tradingWin = CreateDockableWindowOnParent(LeftAdminRoot, "RobinhoodSimWindow", "ROBINHOOD // AGENT MCP SIM", new Vector2(1080f, 660f), out RectTransform tradingBody);
             TradingWindowBody = tradingBody;
             _mgr.allDockableWindows.Add(tradingWin);
+        }
+
+        */
+
+        private void Awake()
+        {
+            _mgr = GetComponent<AriaHudFeatureManager>();
+            if (mainCamera == null) mainCamera = Camera.main;
+
+            if (roomCenter == null)
+            {
+                var found = GameObject.Find("WorldHudRoom");
+                if (found != null) roomCenter = found.transform;
+            }
+
+            // Build ONLY Sector 01 (Front Station) + persistent top controls on Frame 0
+            BuildFrontStation();
+        }
+
+        private void Start()
+        {
+            StartCoroutine(BuildSecondarySectorsRoutine());
+        }
+
+        private IEnumerator BuildSecondarySectorsRoutine()
+        {
+            // Yield 1 frame so FrontStation renders and WebSocket connects first
+            yield return null;
+            BuildRightDashboards();
+
+            yield return null;
+            BuildRearReserve();
+
+            yield return null;
+            BuildLeftAdmin();
+            IsLeftAdminBuilt = true;
+            OnLeftAdminBuilt?.Invoke();
+        }
+
+        private void BuildFrontStation()
+        {
+            FrontStationRoot = CreateStationCanvas("Station_01_FrontCore", 0f);
+
+            // Keep persistent controls on the Screen-Space Overlay (this.transform)
+            BuildTopControls(transform);
+
+            // Build drawers onto the Front 3D Wall (FrontStationRoot)
+            BuildSessionsDrawer(FrontStationRoot);
+            BuildTranscriptDrawer(FrontStationRoot);
+            BuildSubAgentTraceDrawer(FrontStationRoot);
+            BuildRightDrawerColumn(FrontStationRoot);
+        }
+
+        private void BuildRightDashboards()
+        {
+            RightDashboardsRoot = CreateStationCanvas("Station_02_RightDashboards", 90f);
+            BuildStationPlaceholder(RightDashboardsRoot, "SECTOR 02 // STACK & GPU TELEMETRY");
+        }
+
+        private void BuildRearReserve()
+        {
+            RearReserveRoot = CreateStationCanvas("Station_03_RearReserve", 180f);
+            BuildStationPlaceholder(RearReserveRoot, "SECTOR 03 // AUXILIARY BAY");
+        }
+
+        private void BuildLeftAdmin()
+        {
+            LeftAdminRoot = CreateStationCanvas("Station_04_LeftAdmin", -90f);
+
+            // Dockable window shell on Sector 04 (LeftAdminRoot) for Robinhood Agent MCP
+            var tradingWin = CreateDockableWindowOnParent(
+                LeftAdminRoot,
+                "RobinhoodSimWindow",
+                "ROBINHOOD // AGENT MCP SIM",
+                new Vector2(1080f, 660f),
+                out RectTransform tradingBody
+            );
+            TradingWindowBody = tradingBody;
+            if (_mgr != null)
+                _mgr.allDockableWindows.Add(tradingWin);
         }
 
         private RectTransform CreateStationCanvas(string stationName, float yawDegrees)
@@ -262,6 +348,9 @@ namespace ARIA.HUD
             var panel = CreateDrawerOnParent(parent, "SubAgentTraceDrawer", "WORKER // TRACE LOG",
                 new Vector2(1f, 1f), new Vector2(-308f, -424f), new Vector2(360f, 320f), out RectTransform body);
 
+            if (_mgr != null)
+                _mgr.allPanels.Remove(panel);
+
             var headerLabel = panel.transform.Find("Header/Title").GetComponent<TextMeshProUGUI>();
             var headerCloseBtn = panel.transform.Find("Header/ToggleBtn").GetComponent<Button>();
             headerCloseBtn.GetComponentInChildren<TextMeshProUGUI>().text = "[X]";
@@ -280,6 +369,9 @@ namespace ARIA.HUD
             _mgr.subAgentTraceHeader = headerLabel;
             _mgr.subAgentTraceBody = logTmp;
             _mgr.subAgentTraceCloseBtn = headerCloseBtn;
+
+            // Hide immediately so it never appears open on boot
+            panel.gameObject.SetActive(false);
         }
 
         private void BuildTranscriptDrawer(Transform parent)
@@ -543,6 +635,8 @@ namespace ARIA.HUD
             panel.bodyCanvasGroup = body.GetComponent<CanvasGroup>();
             panel.toggleLabel = toggleBtn.GetComponentInChildren<TextMeshProUGUI>();
             toggleBtn.onClick.AddListener(panel.Toggle);
+            panel.startMinimized = true;
+            panel.SetMinimized(true, true);
 
             return panel;
         }

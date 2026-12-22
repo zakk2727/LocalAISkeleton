@@ -15,3 +15,4 @@ python-dotenv
 bs4
 croniter
 curl_cffi
+watchdog
