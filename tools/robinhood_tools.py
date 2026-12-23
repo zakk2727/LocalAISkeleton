@@ -322,12 +322,7 @@ async def sim_place_order(
         f"{sub_acct}_buying_power_remaining": round(new_cash, 2),
     }
 
-async def sim_get_order_history(
-    symbol: Optional[str] = None,
-    sub_account: Optional[str] = None,
-    limit: int = 25,
-    account_id: str = "sim_mcp_default",
-) -> Dict[str, Any]:
+async def sim_get_order_history(symbol: Optional[str] = None, sub_account: Optional[str] = None, limit: int = 25, account_id: str = "sim_mcp_default",) -> Dict[str, Any]:
     """Query past simulated paper-trading orders, fills, realized P&L,
     sub-agent attributions, and rationales from Postgres.
     """
@@ -370,11 +365,7 @@ async def sim_get_order_history(
         out.append(item)
     return {"orders": out}
 
-async def sim_manage_watchlist(
-    action: str,
-    symbol: str,
-    user_id: str = "zakk",
-) -> Dict[str, Any]:
+async def sim_manage_watchlist(action: str, symbol: str, user_id: str = "zakk",) -> Dict[str, Any]:
     """Add or remove a ticker symbol on the user's Postgres trading watchlist
     displayed in Sector 04 HUD.
     """
@@ -419,11 +410,7 @@ async def sim_manage_watchlist(
         "watchlist": [r["symbol"] for r in rows],
     }
 
-async def sim_get_stored_historicals(
-    symbol: str,
-    interval: str = "day",
-    limit: int = 30,
-) -> Dict[str, Any]:
+async def sim_get_stored_historicals(symbol: str, interval: str = "day", limit: int = 30,) -> Dict[str, Any]:
     """Retrieve stored historical OHLCV bars with pct_change and sma_20 from Postgres."""
     pool = await _get_pool()
     if not pool:
@@ -458,14 +445,7 @@ async def sim_get_stored_historicals(
         })
     return {"symbol": sym, "interval": interval, "count": len(bars), "bars": bars}
 
-async def rh_query_slice(
-    source: str,
-    cache_key: str = "",
-    symbol: str = "",
-    tool_name: str = "get_financials",
-    offset: int = 0,
-    limit: int = 20,
-) -> Dict[str, Any]:
+async def rh_query_slice(source: str, cache_key: str = "", symbol: str = "", tool_name: str = "get_financials", offset: int = 0, limit: int = 20,) -> Dict[str, Any]:
     """Query paginated rows from cached Robinhood datasets (source='ephemeral' with cache_key),
     stored SCD-2 fundamentals (source='fundamentals' with symbol & tool_name),
     or field-level financial change diffs (source='changes' with optional symbol).

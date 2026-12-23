@@ -1,7 +1,7 @@
 import os
 import json
 import asyncpg
-from typing import Optional, Any
+from typing import Optional, Any, List
 
 from dotenv import load_dotenv
 
@@ -21,25 +21,12 @@ class Database:
     @classmethod
     async def connect(cls):
         if cls.pool is None:
-            dsn = os.getenv(
-                "DATABASE_URL",
-                f"postgresql://{PG_USER}:{PG_PASS}@{PG_HOST}:{PG_PORT}/{PG_DB}"
-            )
-            cls.pool = await asyncpg.create_pool(
-                dsn=dsn,
-                min_size=2,
-                max_size=10,
-                init=cls._init_connection
-            )
+            dsn = os.getenv("DATABASE_URL", f"postgresql://{PG_USER}:{PG_PASS}@{PG_HOST}:{PG_PORT}/{PG_DB}")
+            cls.pool = await asyncpg.create_pool(dsn=dsn, min_size=2, max_size=10, init=cls._init_connection)
 
     @staticmethod
     async def _init_connection(conn: asyncpg.Connection):
-        await conn.set_type_codec(
-            "jsonb",
-            encoder=json.dumps,
-            decoder=json.loads,
-            schema="pg_catalog"
-        )
+        await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
 
     @classmethod
     async def disconnect(cls):

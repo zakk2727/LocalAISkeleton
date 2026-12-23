@@ -52,11 +52,7 @@ class Adapter:
         return f"{ws_root}/v1/realtime?{query}"
 
     @staticmethod
-    async def get_slot_ctx_size(
-        model_name: str,
-        headroom_ratio: float = 0.85,
-        force_refresh: bool = False,
-    ) -> int:
+    async def get_slot_ctx_size(model_name: str, headroom_ratio: float = 0.85, force_refresh: bool = False,) -> int:
         """
         Resolve the true per-slot context window from llama-cpp-server's /slots
         or /props endpoints so ContextCompactor compacts before slot overflow.
@@ -93,11 +89,10 @@ class Adapter:
             print(f"Warning: could not query per-slot n_ctx for {model_name}: {e}")
 
         if raw_slot_ctx is None:
-            # Fallback to configured max_ctx (or 43776 default for 131072 / 3 slots)
-            raw_slot_ctx = getattr(instance, "max_ctx", 43776) or 43776
+            raw_slot_ctx = getattr(instance, "max_ctx", 32768) or 32768
 
         _SLOT_CTX_CACHE[cache_key] = raw_slot_ctx
-        return max(4096, int(raw_slot_ctx * headroom_ratio))
+        return max(32768, int(raw_slot_ctx * headroom_ratio))
 
     @staticmethod
     async def stop_reasoning(model_name: str, completion_id: str) -> bool:
@@ -112,11 +107,7 @@ class Adapter:
         root = Adapter._root_url(instance.base_url)
         control_url = f"{root}/v1/chat/completions/control"
 
-        payload = {
-            "id": completion_id,
-            "action": "reasoning_end",
-            "model": instance.model_id,
-        }
+        payload = {"id": completion_id, "action": "reasoning_end", "model": instance.model_id,}
 
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
@@ -129,15 +120,7 @@ class Adapter:
         return False
 
     @staticmethod
-    async def call_llm_events(
-        model_name: str,
-        messages: list[dict],
-        tools: list[dict] | None = None,
-        allow_default_tools: bool = True,
-        reasoning_control: bool = True,
-        reasoning_effort: str | None = None,
-        id_slot: int = -1,
-    ):
+    async def call_llm_events(model_name: str, messages: list[dict], tools: list[dict] | None = None, allow_default_tools: bool = True, reasoning_control: bool = True, reasoning_effort: str | None = None, id_slot: int = -1,):
         instance = Adapter.get_client_for_model(model_name)
         url = f"{instance.base_url.rstrip('/')}/chat/completions"
 
@@ -197,16 +180,8 @@ class Adapter:
                     # Emit exact server token accounting when present on final chunk
                     timings = chunk_obj.get("timings")
                     if timings:
-                        total_ctx = (
-                            timings.get("prompt_n", 0)
-                            + timings.get("cache_n", 0)
-                            + timings.get("predicted_n", 0)
-                        )
-                        yield {
-                            "type": "timings",
-                            "timings": timings,
-                            "total_context_tokens": total_ctx,
-                        }
+                        total_ctx = (timings.get("prompt_n", 0) + timings.get("cache_n", 0) + timings.get("predicted_n", 0))
+                        yield {"type": "timings", "timings": timings, "total_context_tokens": total_ctx,}
 
                     choices = chunk_obj.get("choices") or []
                     if not choices:
@@ -228,11 +203,7 @@ class Adapter:
                         fn_args = tc.get("function", {}).get("arguments", "")
 
                         if idx not in tool_buffers:
-                            tool_buffers[idx] = {
-                                "id": tc.get("id", ""),
-                                "name": fn_name,
-                                "arguments": "",
-                            }
+                            tool_buffers[idx] = {"id": tc.get("id", ""), "name": fn_name, "arguments": "",}
                         elif fn_name and not tool_buffers[idx]["name"]:
                             tool_buffers[idx]["name"] = fn_name
 
@@ -240,12 +211,7 @@ class Adapter:
                             tool_buffers[idx]["arguments"] += fn_args
 
                         if fn_name or fn_args:
-                            yield {
-                                "type": "tool_call_delta",
-                                "index": idx,
-                                "name": fn_name,
-                                "arguments_delta": fn_args,
-                            }
+                            yield {"type": "tool_call_delta", "index": idx, "name": fn_name, "arguments_delta": fn_args,}
         # 4. Yield completed tool calls after stream finishes
         for tc in tool_buffers.values():
             yield {"type": "tool_call", "tool_call": tc}

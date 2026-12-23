@@ -228,10 +228,7 @@ class SubAgentOrchestrator:
         """Subscribe to Redis Pub/Sub so worker completions and peer messages inject into session.inbox."""
         if self._bus_task and not self._bus_task.done():
             return
-        self._bus_task = self.session.spawn_background_task(
-            self._listen_redis_bus(),
-            label=f"redis-bus:{str(self.session.session_id)[:8]}",
-        )
+        self._bus_task = self.session.spawn_background_task(self._listen_redis_bus(), label=f"redis-bus:{str(self.session.session_id)[:8]}",)
 
     async def stop_bus_listener(self) -> None:
         if self._bus_task and not self._bus_task.done():
@@ -471,19 +468,13 @@ class SubAgentOrchestrator:
                 except Exception:
                     payload_val = {"raw": payload_val}
             payload_dict = payload_val if isinstance(payload_val, dict) else {}
-            item["summary"] = (
-                payload_dict.get("summary")
-                or payload_dict.get("arguments")
-                or item.get("event_type", "")
-            )
+            item["summary"] = (payload_dict.get("summary") or payload_dict.get("arguments") or item.get("event_type", ""))
             item["payload"] = json.dumps(payload_dict)
             results.append(item)
         return results
 
     @staticmethod
-    async def get_session_workers(
-        session_id: str, task_id: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
+    async def get_session_workers(session_id: str, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if not db.pool or not session_id:
             return []
         sid_str = str(session_id)
@@ -618,19 +609,8 @@ class SubAgentOrchestrator:
             },
         )
 
-    async def spawn(
-        self,
-        agent_role: str,
-        objective: str,
-        model_name: str,
-        allowed_tools: Optional[List[str]] = None,
-        reasoning_effort: Optional[str] = None,
-    ) -> str:
-        effective_effort = (
-            reasoning_effort.strip().lower()
-            if reasoning_effort
-            else SUBAGENT_ROLE_EFFORT.get(agent_role, "medium")
-        )
+    async def spawn(self, agent_role: str, objective: str, model_name: str, allowed_tools: Optional[List[str]] = None, reasoning_effort: Optional[str] = None,) -> str:
+        effective_effort = (reasoning_effort.strip().lower() if reasoning_effort else SUBAGENT_ROLE_EFFORT.get(agent_role, "medium"))
         task_id = str(uuid.uuid4())
         tid = uuid.UUID(task_id)
         sid_str = str(self.session.session_id)
@@ -668,21 +648,14 @@ class SubAgentOrchestrator:
             objective=objective,
         )
 
-        task = self.session.spawn_background_task(
-            self._run_worker(task_id, agent_role, objective, model_name, allowed_tools, effective_effort),
-            label=f"subagent:{agent_role}:{task_id[:8]}",
-        )
+        task = self.session.spawn_background_task(self._run_worker(task_id, agent_role, objective, model_name, allowed_tools, effective_effort), label=f"subagent:{agent_role}:{task_id[:8]}",)
         self.active_workers[task_id] = task
         task.add_done_callback(lambda _t, k=task_id: self.active_workers.pop(k, None))
 
-        await self._record_step_event(
-            task_id, 0, "spawned", f"Spawned {agent_role} worker: {objective[:120]}"
-        )
+        await self._record_step_event(task_id, 0, "spawned", f"Spawned {agent_role} worker: {objective[:120]}")
         return task_id
 
-    def _filter_worker_tools(
-        self, agent_role: str, allowed_tools: Optional[List[str]]
-    ) -> List[Dict[str, Any]]:
+    def _filter_worker_tools(self, agent_role: str, allowed_tools: Optional[List[str]]) -> List[Dict[str, Any]]:
         allow_set = set(allowed_tools) if allowed_tools else None
         filtered: List[Dict[str, Any]] = []
 
@@ -700,9 +673,7 @@ class SubAgentOrchestrator:
         return filtered + WORKER_BUS_TOOLS
 
     @staticmethod
-    def _trim_worker_messages(
-        messages: List[Dict[str, Any]], token_budget: int
-    ) -> List[Dict[str, Any]]:
+    def _trim_worker_messages(messages: List[Dict[str, Any]], token_budget: int) -> List[Dict[str, Any]]:
         """Drop middle tool exchanges if worker context approaches the slot limit."""
         char_budget = max(8000, int(token_budget * 3.5))
         while len(messages) > 6:
@@ -712,22 +683,12 @@ class SubAgentOrchestrator:
             del messages[2:4]
         return messages
 
-    async def _run_worker(
-        self,
-        task_id: str,
-        agent_role: str,
-        objective: str,
-        model_name: str,
-        allowed_tools: Optional[List[str]] = None,
-        reasoning_effort: str = "medium",
-    ) -> None:
+    async def _run_worker(self, task_id: str, agent_role: str, objective: str, model_name: str, allowed_tools: Optional[List[str]] = None, reasoning_effort: str = "medium",) -> None:
         tid = _parse_uuid(task_id)
         ctx_token = _active_worker_ctx.set({"role": agent_role, "task_id": task_id})
         max_steps = 25
         assistant_text = ""
-        started_ts = self._worker_meta.get(task_id, {}).get(
-            "started_ts", time.monotonic()
-        )
+        started_ts = self._worker_meta.get(task_id, {}).get("started_ts", time.monotonic())
         
         session_token = RobinhoodSimService.bind_session(self.session)
         sub_token = RobinhoodSimService.bind_subagent(task_id, agent_role)
@@ -777,11 +738,7 @@ class SubAgentOrchestrator:
             
             # Auto-mount the 6 lightweight starter tools for quant workers
             if agent_role == "quant":
-                existing_names = {
-                    t["function"]["name"]
-                    for t in worker_tools
-                    if isinstance(t, dict) and "function" in t
-                }
+                existing_names = {t["function"]["name"] for t in worker_tools if isinstance(t, dict) and "function" in t}
                 for starter_name in QUANT_STARTER_TOOLS:
                     if starter_name not in existing_names:
                         schema = self.mcp.get_schemas_by_names([starter_name])
@@ -828,32 +785,17 @@ class SubAgentOrchestrator:
                 tool_calls: List[Dict[str, Any]] = []
                 file_streamer = ToolCallFileStreamer()
 
-                async for ev in Adapter.call_llm_events(
-                    model_name=model_name,
-                    messages=messages,
-                    tools=worker_tools,
-                    allow_default_tools=False,
-                    reasoning_control=False,
-                    reasoning_effort=reasoning_effort,
-                ):
+                async for ev in Adapter.call_llm_events(model_name=model_name, messages=messages, tools=worker_tools, allow_default_tools=False, reasoning_control=False, reasoning_effort=reasoning_effort,):
                     ev_type = ev.get("type")
                     if ev_type == "content":
                         assistant_text += ev.get("chunk", "")
                     elif ev_type == "tool_call_delta":
-                        await file_streamer.feed_delta(
-                            self.session,
-                            ev.get("index", 0),
-                            ev.get("name"),
-                            ev.get("arguments_delta"),
-                        )
+                        await file_streamer.feed_delta(self.session, ev.get("index", 0), ev.get("name"), ev.get("arguments_delta"),)
                     elif ev_type == "tool_call":
                         tool_calls.append(ev["tool_call"])
 
                 if not tool_calls:
-                    final_text = (
-                        assistant_text.strip()
-                        or "Task completed with no text output."
-                    )
+                    final_text = (assistant_text.strip() or "Task completed with no text output.")
                     break
 
                 formatted_tcs = [
@@ -915,9 +857,7 @@ class SubAgentOrchestrator:
                     )
 
                     if t_name in ("publish_agent_message", "read_agent_bus"):
-                        tool_output = await self._execute_worker_bus_tool(
-                            t_name, t_args
-                        )
+                        tool_output = await self._execute_worker_bus_tool(t_name, t_args)
                     else:
                         tool_output = await self.mcp.execute_tool(t_name, t_args)
 
@@ -930,10 +870,7 @@ class SubAgentOrchestrator:
                         }
                     )
             else:
-                final_text = (
-                    assistant_text.strip()
-                    or f"Reached max step limit ({max_steps})."
-                )
+                final_text = (assistant_text.strip() or f"Reached max step limit ({max_steps}).")
                 
             for rel_p in file_streamer.get_tracked_paths():
                 set_file_generating(rel_p, False)
@@ -968,9 +905,7 @@ class SubAgentOrchestrator:
                 elapsed_ms=elapsed_ms(),
             )
 
-            await self._record_step_event(
-                task_id, max_steps, "completed", final_text[:300]
-            )
+            await self._record_step_event(task_id, max_steps, "completed", final_text[:300])
             await self.publish_bus_event(
                 event_type="worker_completed",
                 sender_role=agent_role,
@@ -1040,9 +975,7 @@ class SubAgentOrchestrator:
                 result_summary=err_msg[:500],
                 elapsed_ms=elapsed_ms(),
                 )
-            await self._record_step_event(
-                task_id, 0, "error", f"Worker failed: {err_msg[:300]}"
-                )    
+            await self._record_step_event(task_id, 0, "error", f"Worker failed: {err_msg[:300]}")    
             await self.publish_bus_event(
                 event_type="worker_completed",
                 sender_role=agent_role,

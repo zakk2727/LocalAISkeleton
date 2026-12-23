@@ -70,16 +70,11 @@ _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 def get_http_client() -> httpx.AsyncClient:
     global _HTTP_CLIENT
     if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
-        _HTTP_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0),
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-        )
+        _HTTP_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0), limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),)
     return _HTTP_CLIENT
-
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
 
 async def http_json(url: str, payload: Any = None, method: Optional[str] = None) -> Any:
     client = get_http_client()
@@ -88,7 +83,6 @@ async def http_json(url: str, payload: Any = None, method: Optional[str] = None)
     if resp.status_code >= 400:
         raise RuntimeError(f"HTTP {resp.status_code} from {url}: {resp.text[:500]}")
     return resp.json()
-
 
 @contextmanager
 def pg_session():
@@ -100,15 +94,11 @@ def pg_session():
     finally:
         con.close()
 
-
 # ---------- Dense + Sparse Encoding & Reranking ----------
 
 def encode_sparse(text: str, k1: float = 1.5) -> dict[str, list]:
     """Deterministic sublinear-TF sparse vector for Qdrant server-side IDF."""
-    tokens = [
-        t for t in _TOKEN_RE.findall(text.lower())
-        if t not in _STOPWORDS and not t.isdigit()
-    ]
+    tokens = [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS and not t.isdigit()]
     if not tokens:
         return {"indices": [0], "values": [0.0]}
 
@@ -128,22 +118,16 @@ def encode_sparse(text: str, k1: float = 1.5) -> dict[str, list]:
         "values": [val for _, val in sorted_items],
     }
 
-
 async def embed_dense(texts: str | list[str]) -> list[list[float]]:
     if isinstance(texts, str):
         texts = [texts]
-    data = await http_json(
-        CFG["embed_url"],
-        {"model": CFG["embed_model"], "input": texts, "dimensions": CFG["dims"]},
-    )
+    data = await http_json(CFG["embed_url"], {"model": CFG["embed_model"], "input": texts, "dimensions": CFG["dims"]},)
     return [p["embedding"] for p in data["data"]]
-
 
 async def encode_hybrid(text: str) -> tuple[list[float], dict[str, list]]:
     dense = (await embed_dense(text))[0]
     sparse = encode_sparse(text)
     return dense, sparse
-
 
 async def rerank(query: str, docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not docs:
@@ -164,8 +148,6 @@ async def rerank(query: str, docs: list[dict[str, Any]]) -> list[dict[str, Any]]
         docs[item["index"]]["rerank_score"] = item["score"]
     docs.sort(key=lambda x: x.get("rerank_score", -1e9), reverse=True)
     return docs
-
-
 
 # ---------- Qdrant Hybrid Collection & Query Helpers ----------
 
@@ -195,7 +177,6 @@ async def _ensure_hybrid_collection(col_name: str, payload_indexes: list[tuple[s
         resp.raise_for_status()
     return "ready"
 
-
 async def q_upsert_hybrid(
     col_name: str,
     point_id: str,
@@ -222,7 +203,6 @@ async def q_upsert_hybrid(
     )
     return point_id
 
-
 async def q_hybrid_query(
     col_name: str,
     query: str,
@@ -244,7 +224,6 @@ async def q_hybrid_query(
 
     res = await http_json(f"{CFG['qdrant']}/collections/{col_name}/points/query", body)
     return res.get("result", {}).get("points", [])
-
 
 # ---------- Postgres Schema Init ----------
 
@@ -382,7 +361,6 @@ async def agent_pref_add(
 
     return {"status": "stored", "id": pid, "pg_id": pg_id, "agent_id": agent_id, "category": category}
 
-
 async def agent_pref_recall(
     query: str,
     agent_id: str = "aria_core",
@@ -408,7 +386,6 @@ async def agent_pref_recall(
     ]
     ranked = (await rerank(query, docs))[:top_k]
     return {"query": query, "agent_id": agent_id, "results": ranked}
-
 
 # ---------- 2. Episodic Agent Memory API (Turn Indexing & Recall) ----------
 
@@ -470,7 +447,6 @@ async def index_agent_turn(
     await q_upsert_hybrid(col, point_id, dense_vec, sparse_vec, payload)
     return {"status": "indexed", "point_id": point_id, "session_id": session_id, "turn_seq": turn_seq}
 
-
 async def episodic_memory_recall(
     query: str,
     session_id: Optional[str] = None,
@@ -501,7 +477,6 @@ async def episodic_memory_recall(
     ranked = (await rerank(query, docs))[:top_k]
     return {"query": query, "results": ranked}
 
-
 # ---------- 3. Static Knowledge Base API ----------
 
 _FENCED_BLOCK_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
@@ -511,9 +486,7 @@ _BRACE_DECL_RE = re.compile(
     r"^\s*(?:export\s+(?:default\s+)?)?"
     r"(?:public|private|protected|internal|static|abstract|sealed|virtual|override|async|readonly|partial|\s)*"
     r"(?:class|struct|interface|enum|record|namespace|function|const\s+[A-Za-z0-9_$]+\s*=\s*(?:async\s*)?\(|"
-    r"(?:[A-Za-z0-9_<>\[\], ?]+\s+)+[A-Za-z0-9_]+\s*\()"
-)
-
+    r"(?:[A-Za-z0-9_<>\[\], ?]+\s+)+[A-Za-z0-9_]+\s*\()")
 
 def _split_lines_with_overlap(text: str, chunk_size: int = 900, overlap: int = 150,) -> list[str]:
     """Split text cleanly along line boundaries while maintaining line overlap."""
@@ -563,12 +536,7 @@ def _split_lines_with_overlap(text: str, chunk_size: int = 900, overlap: int = 1
             pieces.append(tail)
     return pieces
 
-def _recursive_split_text(
-    text: str,
-    chunk_size: int = 900,
-    overlap: int = 150,
-    separators: tuple[str, ...] = ("\n\n", "\n", ". ", " "),
-) -> list[str]:
+def _recursive_split_text(text: str, chunk_size: int = 900, overlap: int = 150, separators: tuple[str, ...] = ("\n\n", "\n", ". ", " "),) -> list[str]:
     """Recursively split prose/docs along natural boundaries, keeping code fences intact."""
     text = text.strip()
     if not text:
@@ -640,11 +608,7 @@ def _recursive_split_text(
         out.append(cur)
     return out
 
-def _chunk_python_ast(
-    text: str,
-    chunk_size: int = 900,
-    overlap: int = 150,
-) -> list[dict[str, Any]]:
+def _chunk_python_ast(text: str, chunk_size: int = 900, overlap: int = 150,) -> list[dict[str, Any]]:
     """AST-aware Python splitter preserving class/function definitions and decorators."""
     try:
         tree = ast.parse(text)
@@ -691,20 +655,12 @@ def _chunk_python_ast(
         if len(block_txt) <= chunk_size:
             chunks.append({"section_title": title, "text": block_txt})
         else:
-            for idx, piece in enumerate(
-                _split_lines_with_overlap(block_txt, chunk_size=chunk_size, overlap=overlap),
-                start=1,
-            ):
+            for idx, piece in enumerate(_split_lines_with_overlap(block_txt, chunk_size=chunk_size, overlap=overlap), start=1,):
                 sec_name = title if idx == 1 else f"{title} (part {idx})"
                 chunks.append({"section_title": sec_name, "text": piece})
     return chunks
 
-def _chunk_yaml_or_ini(
-    text: str,
-    ext: str,
-    chunk_size: int = 900,
-    overlap: int = 150,
-) -> list[dict[str, Any]]:
+def _chunk_yaml_or_ini(text: str, ext: str, chunk_size: int = 900, overlap: int = 150,) -> list[dict[str, Any]]:
     """Split YAML on unindented top-level keys and INI/TOML on [section] headers."""
     lines = text.splitlines()
     sections: list[tuple[str, list[str]]] = []
@@ -746,19 +702,12 @@ def _chunk_yaml_or_ini(
         if len(sec_text) <= chunk_size:
             chunks.append({"section_title": title, "text": sec_text})
         else:
-            for idx, piece in enumerate(
-                _split_lines_with_overlap(sec_text, chunk_size=chunk_size, overlap=overlap),
-                start=1,
-            ):
+            for idx, piece in enumerate(_split_lines_with_overlap(sec_text, chunk_size=chunk_size, overlap=overlap), start=1,):
                 sec_name = title if idx == 1 else f"{title} (part {idx})"
                 chunks.append({"section_title": sec_name, "text": piece})
     return chunks
 
-def _chunk_markdown_recursive(
-    text: str,
-    chunk_size: int = 900,
-    overlap: int = 150,
-) -> list[dict[str, Any]]:
+def _chunk_markdown_recursive(text: str, chunk_size: int = 900, overlap: int = 150,) -> list[dict[str, Any]]:
     """Heading-aware splitter with code-fence protection and recursive paragraph fallback."""
     lines = text.splitlines()
     sections: list[tuple[str, list[str]]] = []
@@ -791,11 +740,7 @@ def _chunk_markdown_recursive(
                 chunks.append({"section_title": title, "text": piece})
     return chunks
 
-def _chunk_brace_code(
-    text: str,
-    chunk_size: int = 900,
-    overlap: int = 150,
-) -> list[dict[str, Any]]:
+def _chunk_brace_code(text: str, chunk_size: int = 900, overlap: int = 150,) -> list[dict[str, Any]]:
     """Split C#, TypeScript, and JavaScript files along top-level class/method/function declarations."""
     lines = text.splitlines()
     if not lines:
@@ -834,20 +779,12 @@ def _chunk_brace_code(
         if len(sec_text) <= chunk_size:
             chunks.append({"section_title": title, "text": sec_text})
         else:
-            for idx, piece in enumerate(
-                _split_lines_with_overlap(sec_text, chunk_size=chunk_size, overlap=overlap),
-                start=1,
-            ):
+            for idx, piece in enumerate(_split_lines_with_overlap(sec_text, chunk_size=chunk_size, overlap=overlap), start=1,):
                 sec_name = title if idx == 1 else f"{title} (part {idx})"
                 chunks.append({"section_title": sec_name, "text": piece})
     return chunks
 
-def _chunk_file_content(
-    text: str,
-    file_path: Path,
-    chunk_size: int = 900,
-    overlap: int = 150,
-) -> list[dict[str, Any]]:
+def _chunk_file_content(text: str, file_path: Path, chunk_size: int = 900, overlap: int = 150,) -> list[dict[str, Any]]:
     """Dispatch chunking strategy based on file extension."""
     ext = file_path.suffix.lower()
     if ext == ".py":
@@ -858,34 +795,17 @@ def _chunk_file_content(
         return _chunk_yaml_or_ini(text, ext=ext, chunk_size=chunk_size, overlap=overlap)
     return _chunk_markdown_recursive(text, chunk_size=chunk_size, overlap=overlap)
 
-async def kb_ingest_path(
-    target_path: str,
-    domain: str = "general",
-    sub_domain: str = "general",
-    chunk_size: int = 900,
-    overlap: int = 150,
-    force: bool = False,
-    extensions: Optional[list[str]] = None,
-) -> dict[str, Any]:
+async def kb_ingest_path(target_path: str, domain: str = "general", sub_domain: str = "general", chunk_size: int = 900, overlap: int = 150, force: bool = False, extensions: Optional[list[str]] = None,) -> dict[str, Any]:
     """Ingest a file or directory into `knowledge_base` using format-aware chunking."""
     p = Path(target_path)
     if not p.exists():
         return {"error": f"Path does not exist: {target_path}"}
 
-    default_exts = {
-        ".md", ".txt", ".py", ".json", ".yml", ".yaml", ".sh", ".sql", ".ini", ".toml",
-        ".cs", ".ts", ".tsx", ".js", ".mjs", ".cjs",
-    }
-    skip_dirs = {
-        "node_modules", "__pycache__", ".git", ".next", "dist", "build", "bin", "obj", ".venv", "venv",
-    }
+    default_exts = {".md", ".txt", ".py", ".json", ".yml", ".yaml", ".sh", ".sql", ".ini", ".toml", ".cs", ".ts", ".tsx", ".js", ".mjs", ".cjs",}
+    skip_dirs = {"node_modules", "__pycache__", ".git", ".next", "dist", "build", "bin", "obj", ".venv", "venv",}
     
     if extensions:
-        allowed_exts = {
-            e.lower() if e.startswith(".") else f".{e.lower()}"
-            for e in extensions
-            if e and e.strip()
-        }
+        allowed_exts = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions if e and e.strip()}
     else:
         allowed_exts = default_exts
 
@@ -983,13 +903,7 @@ async def kb_ingest_path(
         "sub_domain": sub_domain,
     }
 
-async def kb_search(
-    query: str,
-    domain: Optional[str] = None,
-    sub_domain: Optional[str] = None,
-    top_k: int = 6,
-    candidates: int = 20,
-) -> dict[str, Any]:
+async def kb_search(query: str, domain: Optional[str] = None, sub_domain: Optional[str] = None, top_k: int = 6, candidates: int = 20,) -> dict[str, Any]:
     col = CFG["collections"]["knowledge_base"]
     filters: list[dict[str, Any]] = []
     if domain:
@@ -1012,12 +926,7 @@ async def kb_search(
     ranked = (await rerank(query, docs))[:top_k]
     return {"query": query, "results": ranked}
 
-async def backfill_episodic_memory(
-    session_id: Optional[str] = None,
-    limit: Optional[int] = None,
-    concurrency: int = 2,
-    skip_existing: bool = True,
-) -> dict[str, Any]:
+async def backfill_episodic_memory(session_id: Optional[str] = None, limit: Optional[int] = None, concurrency: int = 2, skip_existing: bool = True,) -> dict[str, Any]:
     """Backfill historical Postgres `conversation_turns` into Qdrant `agent_memory`."""
     col = CFG["collections"]["agent_memory"]
 

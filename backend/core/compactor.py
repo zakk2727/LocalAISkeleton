@@ -37,11 +37,7 @@ class ContextCompactor:
         return int(total_chars / 3.5)
     
     @classmethod
-    async def count_tokens_exact(
-        cls,
-        messages: List[Dict[str, Any]],
-        model_name: str,
-    ) -> int:
+    async def count_tokens_exact(cls, messages: List[Dict[str, Any]], model_name: str,) -> int:
         """
         Queries llama-cpp-server's /tokenize endpoint for exact GGUF token counts.
         Falls back to estimate_tokens() if the server is busy or unreachable.
@@ -66,14 +62,7 @@ class ContextCompactor:
         full_blob = "".join(serialized_parts)
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.post(
-                    f"{LLAMA_API_BASE_URL}/tokenize",
-                    json={
-                        "model": model_name,
-                        "content": full_blob,
-                        "add_special": True,
-                    },
-                )
+                resp = await client.post(f"{LLAMA_API_BASE_URL}/tokenize", json={"model": model_name, "content": full_blob, "add_special": True,},)
                 if resp.status_code == 200:
                     tokens = resp.json().get("tokens", [])
                     return len(tokens) + framing_overhead
@@ -133,10 +122,7 @@ class ContextCompactor:
         return current_tokens >= int(limit * self.trigger_ratio)
 
     @staticmethod
-    def _prune_stale_tool_outputs(
-        middle_slice: List[Dict[str, Any]],
-        max_tool_chars: int = 300,
-    ) -> Tuple[List[Dict[str, Any]], int]:
+    def _prune_stale_tool_outputs(middle_slice: List[Dict[str, Any]], max_tool_chars: int = 300,) -> Tuple[List[Dict[str, Any]], int]:
         """
         Stage 1: Replace large historical tool outputs with compact stubs.
         Returns (pruned_messages, pruned_count).
@@ -171,10 +157,7 @@ class ContextCompactor:
         return pruned_messages, pruned_count
 
     @staticmethod
-    async def _summarize_middle_history(
-        middle_slice: List[Dict[str, Any]],
-        model_name: str,
-    ) -> str:
+    async def _summarize_middle_history(middle_slice: List[Dict[str, Any]], model_name: str,) -> str:
         """
         Stage 2: Condense older conversational turns into a high-signal state block.
         """

@@ -110,10 +110,7 @@ def pg_session():
 
 def encode_sparse(text: str, k1: float = 1.5) -> dict[str, list]:
     """Deterministic sublinear-TF sparse vector matching knowledge_memory.py."""
-    tokens = [
-        t for t in _TOKEN_RE.findall(text.lower())
-        if t not in _STOPWORDS and not t.isdigit()
-    ]
+    tokens = [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS and not t.isdigit()]
     if not tokens:
         return {"indices": [0], "values": [0.0]}
 
@@ -210,16 +207,7 @@ async def q_init() -> str:
         await asyncio.sleep(0.5)
     return f"not_ready:{st}"
 
-async def q_add(
-    text: str,
-    dense_vec: list[float],
-    sparse_vec: dict[str, list],
-    user_id: str,
-    kind: str,
-    source: str,
-    extra: Optional[dict[str, Any]] = None,
-    point_id: Optional[str] = None,
-) -> str:
+async def q_add(text: str, dense_vec: list[float], sparse_vec: dict[str, list], user_id: str, kind: str, source: str, extra: Optional[dict[str, Any]] = None, point_id: Optional[str] = None,) -> str:
     pid = point_id or str(uuid.uuid4())
     payload = {
         "user_id": user_id,
@@ -249,12 +237,7 @@ async def q_add(
     )
     return pid
 
-async def q_search_dense(
-    dense_vec: list[float],
-    limit: int = 1,
-    user_id: Optional[str] = None,
-    kind: Optional[str] = None,
-) -> list[dict[str, Any]]:
+async def q_search_dense(dense_vec: list[float], limit: int = 1, user_id: Optional[str] = None, kind: Optional[str] = None,) -> list[dict[str, Any]]:
     """Dense-only query used for exact cosine deduplication checks."""
     body: dict[str, Any] = {
         "query": dense_vec,
@@ -272,13 +255,7 @@ async def q_search_dense(
     res = await http_json(f"{CFG['qdrant']}/collections/{CFG['collection']}/points/query", body)
     return res.get("result", {}).get("points", [])
 
-async def q_search_hybrid(
-    dense_vec: list[float],
-    sparse_vec: dict[str, list],
-    limit: int = 20,
-    user_id: Optional[str] = None,
-    kind: Optional[str] = None,
-) -> list[dict[str, Any]]:
+async def q_search_hybrid(dense_vec: list[float], sparse_vec: dict[str, list], limit: int = 20, user_id: Optional[str] = None, kind: Optional[str] = None,) -> list[dict[str, Any]]:
     """Named dense + sparse RRF fusion query."""
     body: dict[str, Any] = {
         "prefetch": [
@@ -632,12 +609,7 @@ async def async_add(
         out["digest"] = await _refresh_digest_internal(user)
     return out
 
-async def async_recall(
-    query: str,
-    user: str = "zakk",
-    top_k: int = 5,
-    candidates: int = 20,
-) -> dict[str, Any]:
+async def async_recall(query: str, user: str = "zakk", top_k: int = 5, candidates: int = 20,) -> dict[str, Any]:
     dense_vec, sparse_vec = await encode_hybrid(query)
     cands = await q_search_hybrid(dense_vec, sparse_vec, limit=candidates, user_id=user)
     docs = [
@@ -699,26 +671,13 @@ async def async_digest(user: str = "zakk", force: bool = False) -> dict[str, Any
             }
     return await _refresh_digest_internal(user)
 
-async def async_list(
-    user: str = "zakk",
-    kind: Optional[str] = None,
-    limit: int = 50,
-) -> list[dict[str, Any]]:
+async def async_list(user: str = "zakk", kind: Optional[str] = None, limit: int = 50,) -> list[dict[str, Any]]:
     with pg_session() as cur:
-        sel = (
-            "SELECT id, kind, content, source, created_at, stability, confidence, "
-            "conversation_id, evidence FROM user_preferences"
-        )
+        sel = ("SELECT id, kind, content, source, created_at, stability, confidence, conversation_id, evidence FROM user_preferences")
         if kind:
-            cur.execute(
-                sel + " WHERE user_id=%s AND kind=%s ORDER BY created_at DESC LIMIT %s",
-                (user, kind, limit),
-            )
+            cur.execute(sel + " WHERE user_id=%s AND kind=%s ORDER BY created_at DESC LIMIT %s", (user, kind, limit),)
         else:
-            cur.execute(
-                sel + " WHERE user_id=%s ORDER BY created_at DESC LIMIT %s",
-                (user, limit),
-            )
+            cur.execute(sel + " WHERE user_id=%s ORDER BY created_at DESC LIMIT %s", (user, limit),)
         rows = cur.fetchall()
 
     return [
@@ -738,9 +697,7 @@ async def async_list(
 
 async def async_stats(user: str = "zakk") -> dict[str, Any]:
     with pg_session() as cur:
-        cur.execute(
-            "SELECT kind, COUNT(*) FROM user_preferences WHERE user_id=%s GROUP BY kind",
-            (user,),
+        cur.execute("SELECT kind, COUNT(*) FROM user_preferences WHERE user_id=%s GROUP BY kind", (user,),
         )
         counts = {r[0]: r[1] for r in cur.fetchall()}
         prev = _latest_digest_cur(cur, user)

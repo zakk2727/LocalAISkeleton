@@ -51,7 +51,6 @@ def _canonical_hash(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-
 def _compute_dict_diff(old_obj: Any, new_obj: Any, prefix: str = "") -> Dict[str, Dict[str, Any]]:
     """Recursively compute field-level {path: {'old': ..., 'new': ...}} diffs."""
     diffs: Dict[str, Dict[str, Any]] = {}
@@ -69,7 +68,6 @@ def _compute_dict_diff(old_obj: Any, new_obj: Any, prefix: str = "") -> Dict[str
         diffs[prefix or "value"] = {"old": old_obj, "new": new_obj}
     return diffs
 
-
 def _parse_json_safe(raw_output: str) -> Optional[Any]:
     if not raw_output or not isinstance(raw_output, str):
         return None
@@ -81,7 +79,6 @@ def _parse_json_safe(raw_output: str) -> Optional[Any]:
     except Exception:
         return None
 
-
 def _parse_ts(val: Any) -> Optional[datetime]:
     if not val:
         return None
@@ -91,7 +88,6 @@ def _parse_ts(val: Any) -> Optional[datetime]:
         return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
     except Exception:
         return None
-
 
 class RobinhoodDataGateway:
     """

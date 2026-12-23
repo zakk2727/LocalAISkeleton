@@ -17,11 +17,7 @@ class ContextStateManager:
 
     def add_message(self, role: str, content: str):
         msg_id = len(self.raw_history)
-        self.raw_history.append({
-            "id": msg_id,
-            "role": role,
-            "content": content
-        })
+        self.raw_history.append({"id": msg_id, "role": role, "content": content})
 
     def get_current_state(self):
         # This is called to update the view on every new chunk/message

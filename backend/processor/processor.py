@@ -24,7 +24,7 @@ class ContextMetrics:
     warning_level: str
 
 class ContextProcessor:
-    def __init__(self, max_tokens: int = 8192):
+    def __init__(self, max_tokens: int = 131072):
         self.max_tokens = max_tokens
 
     def estimate_tokens(self, text: str) -> int:

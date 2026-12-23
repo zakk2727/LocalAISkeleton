@@ -717,7 +717,6 @@ def _html_to_clean_markdown(title: str, source: str, html: str) -> str:
     clean_md, _ = sanitize_untrusted_text(raw_md, source=f"wikipedia:{title}", wrap=False)
     return clean_md + "\n"
 
-
 async def wiki_ingest_article(
     query: str,
     domain: str = "reference",

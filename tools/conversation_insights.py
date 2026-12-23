@@ -171,7 +171,6 @@ def resolve_session(prefix):
         row = cur.fetchone()
         return row[0] if row else None
 
-
 def _jloads(v):
     if isinstance(v, (dict, list)):
         return v
@@ -179,7 +178,6 @@ def _jloads(v):
         return json.loads(v)
     except (ValueError, TypeError):
         return None
-
 
 def build_transcript(session_id):
     """Return (meta, [(seq_min, seq_max, chunk_text), ...])."""
@@ -244,7 +242,6 @@ def build_transcript(session_id):
         chunks.append((cur_min, cur_max, "\n".join(cur_chunk)))
     return meta, chunks
 
-
 # ---------- LLM extraction ----------
 
 async def llm_extract(session_id, meta, idx, n_chunks, smin, smax, transcript):
@@ -266,7 +263,6 @@ async def llm_extract(session_id, meta, idx, n_chunks, smin, smax, transcript):
             "max_tokens": CFG["max_tokens"],
         },
     )
-
 
 def parse_facts(resp):
     msg = (resp.get("choices") or [{}])[0].get("message") or {}
@@ -291,7 +287,6 @@ def parse_facts(resp):
         if isinstance(obj, dict) and isinstance(obj.get("facts"), list):
             return obj["facts"]
     return []
-
 
 def validate_fact(f, smin, smax):
     if not isinstance(f, dict):
@@ -354,9 +349,7 @@ async def extract_session(session_id, user, no_refresh, dry_run):
         chunk_facts = []
         for attempt in range(2):
             resp = await llm_extract(session_id, meta, idx + 1, len(chunks), smin, smax, transcript)
-            chunk_facts = [
-                v for f in parse_facts(resp) if (v := validate_fact(f, smin, smax))
-            ]
+            chunk_facts = [v for f in parse_facts(resp) if (v := validate_fact(f, smin, smax))]
             if chunk_facts:
                 break
         candidates.extend(chunk_facts)
@@ -404,7 +397,6 @@ async def extract_session(session_id, user, no_refresh, dry_run):
         "skipped": skipped,
         "dry_run": dry_run,
     }
-
 
 async def cmd_extract(args):
     sessions = list_sessions(only_unextracted=not bool(args.session))
@@ -472,7 +464,6 @@ async def cmd_extract(args):
     update_checkpoint(summary)
     print(json.dumps({"status": status, "results": results, **summary}, ensure_ascii=False, default=str))
 
-
 async def cmd_e2e(args):
     sid = resolve_session(args.session)
     if not sid:
@@ -496,21 +487,14 @@ async def cmd_e2e(args):
             )
             rows = cur.fetchall()
 
-        ok_rows = len(rows) >= len(facts1) and all(
-            r[1] in ("stable", "transient") and r[2] is not None and r[3] == sid and r[4]
-            for r in rows
-        )
+        ok_rows = len(rows) >= len(facts1) and all(r[1] in ("stable", "transient") and r[2] is not None and r[3] == sid and r[4] for r in rows)
         out["checks"]["pg_rows_linked_with_stability_confidence_evidence"] = ok_rows
 
         recall_ok = True
         for f in facts1[:2]:
             data = await ms.async_recall(f["text"], user="zakk", top_k=3)
             texts = [r["text"] for r in data["results"]]
-            recall_ok = (
-                recall_ok
-                and f["text"] in texts[:2]
-                and all("stability" in r and "confidence" in r for r in data["results"])
-            )
+            recall_ok = (recall_ok and f["text"] in texts[:2] and all("stability" in r and "confidence" in r for r in data["results"]))
         out["checks"]["recall_returns_fact_top2_with_stability_confidence"] = recall_ok
 
         run2 = await extract_session(sid, "zakk", True, False)
@@ -520,10 +504,7 @@ async def cmd_e2e(args):
             vec = (await ms.embed(f["text"]))[0]
             hits = await ms.q_search(vec, limit=5, user_id="zakk", kind="observation")
             for h in hits:
-                if (
-                    h["payload"].get("text") in fact1_texts
-                    and h["score"] > CFG["dedup_threshold"]
-                ):
+                if (h["payload"].get("text") in fact1_texts and h["score"] > CFG["dedup_threshold"]):
                     leaked.append(f["text"])
                     break
 
@@ -554,7 +535,6 @@ async def cmd_e2e(args):
     print(json.dumps(out, ensure_ascii=False, default=str))
     return 0 if out["status"] == "pass" else 1
 
-
 async def _async_main(args):
     try:
         if args.cmd == "extract":
@@ -565,7 +545,6 @@ async def _async_main(args):
     finally:
         if getattr(ms, "_HTTP_CLIENT", None) and not ms._HTTP_CLIENT.is_closed:
             await ms._HTTP_CLIENT.aclose()
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -582,7 +561,6 @@ def main():
 
     args = ap.parse_args()
     sys.exit(asyncio.run(_async_main(args)))
-
 
 if __name__ == "__main__":
     main()

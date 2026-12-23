@@ -47,14 +47,7 @@ def _to_date(val: Any) -> Optional[date]:
 class RobinhoodSimService:
     _mcp: Optional[MCPToolManager] = None
     _last_snapshot_ts: Dict[str, float] = {}
-    _last_known_prices: Dict[str, float] = {
-        "NVDA": 138.40,
-        "AAPL": 228.15,
-        "TSLA": 249.80,
-        "MSFT": 422.60,
-        "SPY": 584.20,
-        "BTC-USD": 94250.00,
-    }
+    _last_known_prices: Dict[str, float] = {"NVDA": 138.40, "AAPL": 228.15, "TSLA": 249.80, "MSFT": 422.60, "SPY": 584.20, "BTC-USD": 94250.00,}
     
     @staticmethod
     def bind_session(session: Any):
@@ -76,13 +69,7 @@ class RobinhoodSimService:
 
     @staticmethod
     def bind_process(executor_type: str, process_name: str, task_description: str = ""):
-        return _active_process_meta.set(
-            {
-                "executor_type": executor_type,
-                "process_name": process_name,
-                "task_description": task_description,
-            }
-        )
+        return _active_process_meta.set({"executor_type": executor_type, "process_name": process_name, "task_description": task_description,})
 
     @staticmethod
     def reset_process(token) -> None:
@@ -301,40 +288,22 @@ class RobinhoodSimService:
         try:
             raw_str = await cls._mcp.execute_tool("get_watchlists", "{}")
             parsed = json.loads(raw_str)
-            lists = (
-                parsed.get("data", {}).get("watchlists")
-                or parsed.get("data", {}).get("results")
-                or []
-            )
+            lists = (parsed.get("data", {}).get("watchlists") or parsed.get("data", {}).get("results") or [])
             for wl in lists:
                 lid = str(wl.get("id") or "")
                 if not lid:
                     continue
                 syms = await cls.get_watchlist_symbols(lid, user_id=user_id)
                 for sym in syms:
-                    await cls.manage_watchlist(
-                        "add",
-                        sym,
-                        source="RH_WATCHLIST",
-                        user_id=user_id,
-                        trigger_sync=False,
-                    )
+                    await cls.manage_watchlist("add", sym, source="RH_WATCHLIST", user_id=user_id, trigger_sync=False,)
                     if sym not in added:
                         added.append(sym)
         except Exception as e:
             return {"status": "error", "reason": str(e)}
-        return {
-            "status": "ok",
-            "imported": added,
-            "watchlist": await cls.get_watchlist(user_id),
-        }
+        return {"status": "ok", "imported": added, "watchlist": await cls.get_watchlist(user_id),}
 
     @classmethod
-    async def sync_historicals_for_symbols(
-        cls,
-        symbols: List[str],
-        intervals: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
+    async def sync_historicals_for_symbols(cls, symbols: List[str], intervals: Optional[List[str]] = None,) -> Dict[str, Any]:
         """
         One-time bulk dump (2Y day, 60D hour, 14D 5minute) for newly added equity tickers,
         and incremental delta append from MAX(begins_at) -> now() for existing tickers.
@@ -342,18 +311,12 @@ class RobinhoodSimService:
         if not cls._mcp or not db.pool:
             return {"status": "skipped", "reason": "MCP or DB unavailable"}
 
-        equities = sorted(
-            {s.strip().upper() for s in symbols if s.strip() and not _is_crypto_symbol(s)}
-        )
+        equities = sorted({s.strip().upper() for s in symbols if s.strip() and not _is_crypto_symbol(s)})
         if not equities:
             return {"status": "ok", "symbols": 0, "bars_upserted": 0}
 
         intervals = intervals or ["day", "hour", "5minute"]
-        default_lookback = {
-            "day": timedelta(days=365),
-            "hour": timedelta(days=30),
-            "5minute": timedelta(days=7),
-        }
+        default_lookback = {"day": timedelta(days=365), "hour": timedelta(days=30), "5minute": timedelta(days=7),}
         now_utc = datetime.now(timezone.utc)
         total_upserted = 0
 
@@ -540,19 +503,12 @@ class RobinhoodSimService:
 
         syms: List[str] = []
         try:
-            items_raw = await cls._mcp.execute_tool(
-                "get_watchlist_items", json.dumps({"list_id": list_id})
-            )
+            items_raw = await cls._mcp.execute_tool("get_watchlist_items", json.dumps({"list_id": list_id}))
             items_parsed = json.loads(items_raw)
             data = items_parsed.get("data", {})
             entries = data.get("items") or data.get("results") or []
             for entry in entries:
-                s = (
-                    entry.get("symbol")
-                    or (entry.get("instrument") or {}).get("symbol")
-                    or (entry.get("currency_pair") or {}).get("symbol")
-                    or ""
-                )
+                s = (entry.get("symbol") or (entry.get("instrument") or {}).get("symbol") or (entry.get("currency_pair") or {}).get("symbol") or "")
                 s = str(s).strip().upper()
                 if s and s not in syms:
                     syms.append(s)
@@ -561,9 +517,7 @@ class RobinhoodSimService:
         return syms
 
     @classmethod
-    async def modify_watchlist_by_id(
-        cls, list_id: str, action: str, symbol: str, user_id: str = "zakk"
-    ) -> Dict[str, Any]:
+    async def modify_watchlist_by_id(cls, list_id: str, action: str, symbol: str, user_id: str = "zakk") -> Dict[str, Any]:
         sym = symbol.strip().upper()
         act = action.strip().lower()
 
@@ -583,14 +537,7 @@ class RobinhoodSimService:
             return {"status": "error", "reason": str(e)}
 
     @classmethod
-    async def manage_watchlist(
-        cls,
-        action: str,
-        symbol: str,
-        source: str = "QUANT_AGENT",
-        user_id: str = "zakk",
-        trigger_sync: bool = True,
-    ) -> Dict[str, Any]:
+    async def manage_watchlist(cls, action: str, symbol: str, source: str = "QUANT_AGENT", user_id: str = "zakk", trigger_sync: bool = True,) -> Dict[str, Any]:
         if not db.pool:
             return {"status": "error", "reason": "Database pool unavailable"}
         sym = symbol.strip().upper()
@@ -643,9 +590,7 @@ class RobinhoodSimService:
             "3M": (now_utc - timedelta(days=90), "day", 90),
             "1Y": (now_utc - timedelta(days=365), "day", 252),
         }
-        start_dt, interval, limit_bars = range_cfg.get(
-            rk, (now_utc - timedelta(days=2), "5minute", 78)
-        )
+        start_dt, interval, limit_bars = range_cfg.get(rk, (now_utc - timedelta(days=2), "5minute", 78))
         points: List[Dict[str, Any]] = []
         baseline: Optional[float] = None
 
@@ -711,9 +656,7 @@ class RobinhoodSimService:
                             candles = resp.json()
                             for c in reversed(candles[:80]):
                                 if isinstance(c, list) and len(c) >= 5:
-                                    ts_iso = datetime.fromtimestamp(
-                                        int(c[0]), tz=timezone.utc
-                                    ).isoformat()
+                                    ts_iso = datetime.fromtimestamp(int(c[0]), tz=timezone.utc).isoformat()
                                     points.append({"t": ts_iso, "p": round(float(c[4]), 6)})
                 except Exception as e:
                     print(f"[RobinhoodSim] crypto candles fallback for {sym} ({rk}): {e}")
@@ -725,30 +668,14 @@ class RobinhoodSimService:
                     "bounds": "regular",
                 }
                 try:
-                    raw_str = await cls._mcp.execute_tool(
-                        "get_equity_historicals", json.dumps(payload)
-                    )
+                    raw_str = await cls._mcp.execute_tool("get_equity_historicals", json.dumps(payload))
                     parsed = json.loads(raw_str)
                     results = parsed.get("data", {}).get("results") or []
                     if results:
-                        hist_list = (
-                            results[0].get("historicals")
-                            or results[0].get("data_points")
-                            or results[0].get("bars")
-                            or []
-                        )
+                        hist_list = (results[0].get("historicals") or results[0].get("data_points") or results[0].get("bars") or [])
                         for pt in hist_list[-80:]:
-                            px = _to_float(
-                                pt.get("close_price")
-                                or pt.get("close")
-                                or pt.get("mark_price")
-                            )
-                            ts = str(
-                                pt.get("begins_at")
-                                or pt.get("start_time")
-                                or pt.get("timestamp")
-                                or ""
-                            )
+                            px = _to_float(pt.get("close_price") or pt.get("close") or pt.get("mark_price"))
+                            ts = str(pt.get("begins_at") or pt.get("start_time") or pt.get("timestamp") or "")
                             if px and px > 0:
                                 points.append({"t": ts, "p": round(px, 6)})
                 except Exception as e:
@@ -1038,9 +965,7 @@ class RobinhoodSimService:
         return batch[sym]
 
     @classmethod
-    async def get_account_state(
-        cls, account_id: str = "sim_mcp_default", include_watchlist_quotes: bool = False
-    ) -> Dict[str, Any]:
+    async def get_account_state(cls, account_id: str = "sim_mcp_default", include_watchlist_quotes: bool = False) -> Dict[str, Any]:
         if not db.pool:
             return {"error": "Database pool unavailable"}
 
@@ -1178,7 +1103,6 @@ class RobinhoodSimService:
             fill_price = float(quote["bid_price"])
         else:
             fill_price = float(quote["price"])
-
         
         if not quote or float(quote.get("last_trade_price") or 0) <= 0:
             return {"error": f"Unable to fetch a valid live quote for {sym}."}
@@ -1372,14 +1296,7 @@ class RobinhoodSimService:
         }
 
     @classmethod
-    async def get_order_history(
-        cls,
-        symbol: Optional[str] = None,
-        sub_account: Optional[str] = None,
-        executor_type: Optional[str] = None,
-        limit: int = 50,
-        account_id: str = "sim_mcp_default",
-    ) -> List[Dict[str, Any]]:
+    async def get_order_history(cls, symbol: Optional[str] = None, sub_account: Optional[str] = None, executor_type: Optional[str] = None, limit: int = 50, account_id: str = "sim_mcp_default",) -> List[Dict[str, Any]]:
         if not db.pool:
             return []
         capped = max(1, min(int(limit), 200))
@@ -1455,20 +1372,14 @@ class RobinhoodSimService:
         realized_total = sum(float(r["realized_pnl"]) for r in sell_rows)
         gross_profit = sum(wins)
         gross_loss = abs(sum(losses))
-        profit_factor = (
-            round(gross_profit / gross_loss, 2)
-            if gross_loss > 0
-            else (99.0 if gross_profit > 0 else 0.0)
-        )
+        profit_factor = (round(gross_profit / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0))
         closed_count = len(sell_rows)
         win_rate = round((len(wins) / closed_count) * 100.0, 1) if closed_count > 0 else 0.0
 
         by_symbol: Dict[str, Dict[str, Any]] = {}
         for r in sell_rows:
             s = r["symbol"]
-            entry = by_symbol.setdefault(
-                s, {"symbol": s, "trades": 0, "realized_pnl": 0.0, "wins": 0}
-            )
+            entry = by_symbol.setdefault(s, {"symbol": s, "trades": 0, "realized_pnl": 0.0, "wins": 0})
             pnl = float(r["realized_pnl"])
             entry["trades"] += 1
             entry["realized_pnl"] = round(entry["realized_pnl"] + pnl, 2)
@@ -1536,11 +1447,7 @@ class RobinhoodSimService:
                 deltas = [closes[i] - closes[i - 1] for i in range(-14, 0)]
                 gains = sum(d for d in deltas if d > 0) / 14.0
                 losses = abs(sum(d for d in deltas if d < 0)) / 14.0
-                rsi_14 = (
-                    100.0
-                    if losses == 0
-                    else round(100.0 - (100.0 / (1.0 + (gains / losses))), 1)
-                )
+                rsi_14 = (100.0 if losses == 0  else round(100.0 - (100.0 / (1.0 + (gains / losses))), 1))
 
                 sma_20 = round(sum(closes[-20:]) / min(20, len(closes)), 2)
                 sma_50 = round(sum(closes[-50:]) / min(50, len(closes)), 2)

@@ -47,18 +47,15 @@ def _fail(msg):
     print(json.dumps({"error": msg}))
     sys.exit(1)
 
-
 def _ok(payload):
     print(json.dumps(payload, indent=2))
     sys.exit(0)
-
 
 def _cst_display(iso_str):
     if not iso_str:
         return None
     dt = datetime.fromisoformat(iso_str)
     return dt.astimezone(CST).strftime("%Y-%m-%d %H:%M %Z")
-
 
 def _parse_env(pairs):
     env = {}
@@ -69,13 +66,11 @@ def _parse_env(pairs):
         env[k] = v
     return env
 
-
 def _job_view(job):
     d = dict(job)
     d["next_run_cst"] = _cst_display(d.get("next_run_at"))
     d["last_run_cst"] = _cst_display(d.get("last_run_at"))
     return d
-
 
 # ---------------------------------------------------------------- exec
 
@@ -105,48 +100,35 @@ def _run_command(job):
         out, err = "", str(e)
     return status, code, out, err, int((time.monotonic() - started) * 1000)
 
-
 def _tail(s):
     s = s or ""
     return s[-TAIL_BYTES:] if len(s) > TAIL_BYTES else s
-
 
 def _trigger(name):
     job = get_job(name)
     if job is None:
         _fail(f"job {name!r} not found")
     status, code, out, err, ms = _run_command(job)
-    record_run(job["id"], status, exit_code=code,
-               stdout_tail=_tail(out), stderr_tail=_tail(err), duration_ms=ms)
+    record_run(job["id"], status, exit_code=code, stdout_tail=_tail(out), stderr_tail=_tail(err), duration_ms=ms)
     # Keep the schedule consistent: advance next_run_at past now so the
     # daemon does not double-fire on top of the manual trigger.
     if job["enabled"]:
-        update_next(name, next_run_cst(job["schedule"]),
-                    last_run_at=datetime.now(timezone.utc))
-    return {"name": name, "status": status, "exit_code": code,
-            "duration_ms": ms, "stdout_tail": _tail(out),
-            "stderr_tail": _tail(err)}
-
+        update_next(name, next_run_cst(job["schedule"]), last_run_at=datetime.now(timezone.utc))
+    return {"name": name, "status": status, "exit_code": code, "duration_ms": ms, "stdout_tail": _tail(out), "stderr_tail": _tail(err)}
 
 # ---------------------------------------------------------------- cmds
 
 def cmd_create(args):
     ensure_schema()
     env = _parse_env(args.env)
-    res = create_job(
-        args.name, args.schedule, args.command,
-        container=args.container, working_dir=args.dir, env=env,
-        timeout_seconds=args.timeout, notes=args.notes,
-    )
+    res = create_job(args.name, args.schedule, args.command, container=args.container, working_dir=args.dir, env=env, timeout_seconds=args.timeout, notes=args.notes,)
     res["job"] = _job_view(res["job"])
     _ok(res)
-
 
 def cmd_list(args):
     ensure_schema()
     jobs = [_job_view(j) for j in list_jobs(include_disabled=args.all)]
     _ok({"jobs": jobs, "count": len(jobs)})
-
 
 def cmd_update(args):
     ensure_schema()
@@ -176,13 +158,11 @@ def cmd_update(args):
     res["job"] = _job_view(get_job(args.name))
     _ok(res)
 
-
 def cmd_enable(args):
     ensure_schema()
     if not set_enabled(args.name, True):
         _fail(f"job {args.name!r} not found")
     _ok({"name": args.name, "enabled": True})
-
 
 def cmd_disable(args):
     ensure_schema()
@@ -190,18 +170,15 @@ def cmd_disable(args):
         _fail(f"job {args.name!r} not found")
     _ok({"name": args.name, "enabled": False})
 
-
 def cmd_remove(args):
     ensure_schema()
     if not delete_job(args.name):
         _fail(f"job {args.name!r} not found")
     _ok({"removed": args.name})
 
-
 def cmd_run(args):
     ensure_schema()
     _ok(_trigger(args.name))
-
 
 def _daemon_alive():
     try:
@@ -211,7 +188,6 @@ def _daemon_alive():
         return pid
     except (OSError, ValueError):
         return None
-
 
 def cmd_status(args):
     ensure_schema()
@@ -223,7 +199,6 @@ def cmd_status(args):
         "timezone": "America/Chicago (CST/CDT)",
         "jobs": jobs,
     })
-
 
 def cmd_daemon(args):
     ensure_schema()
@@ -273,7 +248,6 @@ def cmd_daemon(args):
                 log(f"job {job['name']}: claim lost (already advanced)")
         time.sleep(args.interval)
 
-
 def main():
     p = argparse.ArgumentParser(prog="cron_tool.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -281,15 +255,12 @@ def main():
     def add_job_args(sp, name_required=True):
         if name_required:
             sp.add_argument("name")
-        sp.add_argument("--schedule", default=None,
-                        help="5-field cron: MIN HOUR DOM MON DOW (America/Chicago)")
+        sp.add_argument("--schedule", default=None, help="5-field cron: MIN HOUR DOM MON DOW (America/Chicago)")
         sp.add_argument("--command", default=None)
-        sp.add_argument("--container", default=None,
-                        help="reserved: target container name (passthrough)")
+        sp.add_argument("--container", default=None, help="reserved: target container name (passthrough)")
         sp.add_argument("--dir", default=None, help="working directory")
         sp.add_argument("--env", action="append", default=[], metavar="K=V")
-        sp.add_argument("--timeout", type=int, default=300,
-                        help="per-run timeout seconds (default 300)")
+        sp.add_argument("--timeout", type=int, default=300, help="per-run timeout seconds (default 300)")
         sp.add_argument("--notes", default=None)
 
     pc = sub.add_parser("create")
@@ -304,8 +275,7 @@ def main():
     pc.set_defaults(fn=cmd_create)
 
     pl = sub.add_parser("list")
-    pl.add_argument("--all", action="store_true",
-                    help="include disabled jobs")
+    pl.add_argument("--all", action="store_true", help="include disabled jobs")
     pl.set_defaults(fn=lambda a: cmd_list(a))
 
     pu = sub.add_parser("update")
@@ -333,8 +303,7 @@ def main():
     ps = sub.add_parser("status");  ps.set_defaults(fn=cmd_status)
 
     pdm = sub.add_parser("daemon")
-    pdm.add_argument("--interval", type=int, default=15,
-                     help="poll interval seconds (default 15)")
+    pdm.add_argument("--interval", type=int, default=15, help="poll interval seconds (default 15)")
     pdm.set_defaults(fn=cmd_daemon)
 
     args = p.parse_args()
@@ -344,7 +313,6 @@ def main():
         raise
     except Exception as e:
         _fail(str(e))
-
 
 if __name__ == "__main__":
     main()
